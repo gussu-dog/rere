@@ -299,6 +299,31 @@ class SearchResultsView(discord.ui.View):
         await self.change_page(interaction, 1)
 
 
+async def post_result_and_remove_progress(
+    interaction: discord.Interaction,
+    content: str,
+    *,
+    embeds: list[discord.Embed] | None = None,
+    view: discord.ui.View | None = None,
+) -> None:
+    try:
+        await interaction.channel.send(
+            content,
+            embeds=embeds or [],
+            view=view,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+    except (discord.HTTPException, OSError) as exc:
+        print(f"Forum search result delivery failed ({type(exc).__name__}).", flush=True)
+        await interaction.edit_original_response(content="검색 결과를 채널에 올리지 못했어요. 잠시 후 다시 시도해 주세요.", embeds=[], view=None)
+        return
+
+    try:
+        await interaction.delete_original_response()
+    except (discord.HTTPException, OSError) as exc:
+        print(f"Forum search progress cleanup failed ({type(exc).__name__}).", flush=True)
+
+
 def install(bot: discord.Client) -> None:
     @bot.tree.command(name="검색", description="포럼 게시글과 댓글을 검색해요!")
     @app_commands.guild_only()
@@ -353,9 +378,9 @@ def install(bot: discord.Client) -> None:
             content = "조건에 맞는 게시글이 없어요."
             if skipped:
                 content += f"\n읽지 못한 게시글 {skipped}개가 있어요. 레레의 메시지 기록 권한을 확인해 주세요."
-            await interaction.edit_original_response(content=content, view=None, embeds=[])
+            await post_result_and_remove_progress(interaction, content)
             return
 
         view = SearchResultsView(hits, forum, query, author, scanned, skipped)
         content, embeds = view.render()
-        await interaction.edit_original_response(content=content, embeds=embeds, view=view)
+        await post_result_and_remove_progress(interaction, content, embeds=embeds, view=view)

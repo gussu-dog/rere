@@ -530,6 +530,30 @@ def make_lock(forum_id: int) -> asyncio.Lock:
     return forum_locks.setdefault(forum_id, asyncio.Lock())
 
 
+async def publish_progress(forum_id: int, message: str, progress=None) -> None:
+    forum_progress[forum_id] = (message, time.monotonic())
+    if progress:
+        await progress(message)
+
+
+async def wait_for_index_progress(
+    forum_id: int,
+    lock: asyncio.Lock,
+    progress,
+) -> None:
+    last_message = None
+    while lock.locked():
+        current = forum_progress.get(forum_id)
+        if current and time.monotonic() - current[1] <= 15:
+            message = current[0]
+        else:
+            message = "레레가 게시판을 살펴보고 있어요. 조금만 기다려 주세요!"
+        if message != last_message:
+            await progress(message)
+            last_message = message
+        await asyncio.sleep(2)
+
+
 async def search_forum(
     forum: discord.ForumChannel,
     query: str | None,
@@ -553,9 +577,10 @@ async def load_forum_index(
     store: ForumIndexStore,
     progress=None,
 ) -> tuple[int, int]:
-    if progress:
-        await progress("레레가 게시판을 살펴보고 있어요!")
     lock = make_lock(forum.id)
+    await publish_progress(forum.id, "레레가 게시판을 살펴보고 있어요!", progress)
+    if progress and lock.locked():
+        await wait_for_index_progress(forum.id, lock, progress)
     async with lock:
         state = await asyncio.to_thread(store.index_state, forum.id)
         # Compare lightweight thread metadata on every request, then read only
@@ -563,8 +588,11 @@ async def load_forum_index(
         should_reconcile = state is not None
 
         if state is None:
-            if progress:
-                await progress("레레가 이 게시판을 처음 살펴보고 있어요. 글이 많으면 조금 걸릴 수 있어요.")
+            await publish_progress(
+                forum.id,
+                "레레가 이 게시판을 처음 살펴보고 있어요. 글이 많으면 조금 걸릴 수 있어요.",
+                progress,
+            )
             threads = await list_forum_threads(forum)
             estimated_pages = sum(
                 max(1, math.ceil((max(getattr(thread, "total_message_sent", 0) or 0,
@@ -577,11 +605,12 @@ async def load_forum_index(
                 minutes = math.ceil(seconds / 60)
                 return "1분 이내" if minutes <= 1 else f"약 {minutes}분"
 
-            if progress:
-                await progress(
-                    f"레레가 글을 찾고 있어요! 예상 소요시간은 {eta_text(estimated_seconds)}예요.\n"
-                    f"살펴본 게시글: 0/{len(threads)}"
-                )
+            await publish_progress(
+                forum.id,
+                f"레레가 글을 찾고 있어요! 예상 소요시간은 {eta_text(estimated_seconds)}예요.\n"
+                f"살펴본 게시글: 0/{len(threads)}",
+                progress,
+            )
             await asyncio.to_thread(store.begin_index, forum.id)
             scanned = 0
             skipped = 0
@@ -596,15 +625,18 @@ async def load_forum_index(
                 await asyncio.to_thread(store.replace_post, forum.id, post)
                 scanned += 1
                 now = time.monotonic()
-                if progress and (position == len(threads) or position % 10 == 0 or now - last_progress >= 8):
+                if position == len(threads) or position % 10 == 0 or now - last_progress >= 8:
                     elapsed = now - scan_started
                     remaining = elapsed / position * (len(threads) - position) if position else estimated_seconds
-                    await progress(
+                    await publish_progress(
+                        forum.id,
                         f"레레가 글을 찾고 있어요! 예상 소요시간은 {eta_text(remaining)}예요.\n"
-                        f"살펴본 게시글: {position}/{len(threads)}"
+                        f"살펴본 게시글: {position}/{len(threads)}",
+                        progress,
                     )
                     last_progress = now
             await asyncio.to_thread(store.finish_index, forum.id, forum.guild.id, scanned, skipped)
+            await publish_progress(forum.id, "레레가 찾은 글을 정리하고 있어요!", progress)
             return scanned, skipped
 
         if should_reconcile:
@@ -612,13 +644,16 @@ async def load_forum_index(
 
         state = await asyncio.to_thread(store.index_state, forum.id)
         if state is None:
+            await publish_progress(forum.id, "레레가 찾은 글을 정리하고 있어요!", progress)
             return 0, 0
+        await publish_progress(forum.id, "레레가 찾은 글을 정리하고 있어요!", progress)
         return state[0], state[1]
 
 
 async def reconcile_forum(forum: discord.ForumChannel, store: ForumIndexStore, progress=None) -> None:
-    if progress:
-        await progress("레레가 새 글이나 바뀐 글이 있는지 살펴보고 있어요!")
+    await publish_progress(
+        forum.id, "레레가 새 글이나 바뀐 글이 있는지 살펴보고 있어요!", progress
+    )
     threads = await list_forum_threads(forum)
     existing = await asyncio.to_thread(store.thread_metadata, forum.id)
     current_ids = {thread.id for thread in threads}
@@ -646,10 +681,12 @@ async def reconcile_forum(forum: discord.ForumChannel, store: ForumIndexStore, p
             skipped += 1
             continue
         await asyncio.to_thread(store.replace_post, forum.id, post)
-        if progress and (position == len(changed) or position % 10 == 0):
-            await progress(
+        if position == len(changed) or position % 10 == 0:
+            await publish_progress(
+                forum.id,
                 f"레레가 새 글을 확인하고 있어요!\n"
-                f"확인한 글: {position}/{len(changed)}"
+                f"확인한 글: {position}/{len(changed)}",
+                progress,
             )
 
     await asyncio.to_thread(store.update_checked, forum.id, forum.guild.id, skipped)
@@ -815,6 +852,7 @@ async def post_result_and_remove_progress(
 def install(bot: discord.Client, data_dir: Path) -> None:
     store = ForumIndexStore(data_dir / "forum-search.sqlite3")
     forum_locks.clear()
+    forum_progress.clear()
     warm_started = False
 
     async def warm_indices() -> None:
@@ -1046,3 +1084,4 @@ async def _log_warm_progress(forum_name: str, message: str) -> None:
 
 
 forum_locks: dict[int, asyncio.Lock] = {}
+forum_progress: dict[int, tuple[str, float]] = {}

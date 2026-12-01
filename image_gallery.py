@@ -251,7 +251,7 @@ async def _image_sources(
     guild: discord.Guild,
     bot_member: discord.Member,
 ) -> tuple[list[tuple[discord.abc.GuildChannel, discord.abc.GuildChannel]], int]:
-    roots: list[discord.abc.GuildChannel] = [*guild.text_channels, *guild.forum_channels]
+    roots: list[discord.abc.GuildChannel] = [*guild.text_channels, *guild.forums]
     sources: dict[int, tuple[discord.abc.GuildChannel, discord.abc.GuildChannel]] = {}
     skipped = 0
 
@@ -544,9 +544,8 @@ def install(bot: discord.Client, data_dir: Path, forum_warm_complete: asyncio.Ev
                 continue
             try:
                 sources, skipped = await _image_sources(guild, bot_member)
-            except (discord.HTTPException, OSError) as exc:
+            except (discord.HTTPException, OSError, AttributeError) as exc:
                 print(f"Image gallery source list failed ({type(exc).__name__}).", flush=True)
-                await asyncio.to_thread(store.finish_guild_scan, guild.id, 0, 1)
                 continue
 
             scanned = 0

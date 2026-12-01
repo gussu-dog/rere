@@ -997,6 +997,7 @@ def format_decimal(value: Decimal) -> str:
 registry = SheetRegistry()
 intents = discord.Intents.none()
 intents.guilds = True
+intents.messages = True
 intents.message_content = True
 bot = commands.Bot(command_prefix=commands.when_mentioned, intents=intents)
 synced_guilds: set[int] = set()
@@ -6533,7 +6534,7 @@ async def main() -> None:
 
 whispers.install(bot, registry.selections_path.parent)
 mafia_game.install(bot, registry)
-forum_search.install(bot)
+forum_search.install(bot, registry.selections_path.parent)
 kitchen.bind(globals())
 
 if __name__ == "__main__":

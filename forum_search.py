@@ -1,21 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
+import sqlite3
 import time
+from contextlib import closing
 from dataclasses import dataclass
+from pathlib import Path
 
 import discord
 from discord import app_commands
-
-
-@dataclass
-class ForumHit:
-    thread: discord.Thread
-    creator_name: str
-    evidence: list[str]
-    tags: list[str]
-    message_count: int
 
 
 @dataclass
@@ -29,16 +24,277 @@ class SearchMessage:
 
 @dataclass
 class ForumPost:
-    thread: discord.Thread
+    thread_id: int
+    title: str
+    jump_url: str
     creator_id: int | None
     creator_name: str
-    messages: list[SearchMessage]
+    created_at: float | None
+    archived: bool
     tags: list[str]
+    last_message_id: int | None
+    messages: list[SearchMessage]
 
 
-CACHE_SECONDS = 60
-forum_cache: dict[int, tuple[float, list[ForumPost], int, int]] = {}
-forum_locks: dict[int, asyncio.Lock] = {}
+@dataclass
+class ForumHit:
+    title: str
+    jump_url: str
+    created_at: float | None
+    archived: bool
+    creator_name: str
+    evidence: list[str]
+    tags: list[str]
+    message_count: int
+
+
+class ForumIndexStore:
+    def __init__(self, path: Path):
+        self.path = path
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self.path)) as database, database:
+            database.execute(
+                "CREATE TABLE IF NOT EXISTS forum_index ("
+                "forum_id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL, "
+                "indexed_at REAL NOT NULL, checked_at REAL NOT NULL, "
+                "scanned INTEGER NOT NULL, skipped INTEGER NOT NULL)"
+            )
+            database.execute(
+                "CREATE TABLE IF NOT EXISTS forum_posts ("
+                "forum_id INTEGER NOT NULL, thread_id INTEGER NOT NULL, "
+                "title TEXT NOT NULL, jump_url TEXT NOT NULL, creator_id INTEGER, "
+                "creator_name TEXT NOT NULL, created_at REAL, archived INTEGER NOT NULL, "
+                "tags_json TEXT NOT NULL, last_message_id INTEGER, "
+                "PRIMARY KEY (forum_id, thread_id))"
+            )
+            database.execute(
+                "CREATE TABLE IF NOT EXISTS forum_messages ("
+                "forum_id INTEGER NOT NULL, thread_id INTEGER NOT NULL, "
+                "message_id INTEGER NOT NULL, author_id INTEGER NOT NULL, "
+                "author_name TEXT NOT NULL, content TEXT NOT NULL, jump_url TEXT NOT NULL, "
+                "PRIMARY KEY (forum_id, thread_id, message_id))"
+            )
+            database.execute(
+                "CREATE INDEX IF NOT EXISTS forum_messages_forum_thread "
+                "ON forum_messages (forum_id, thread_id)"
+            )
+
+    def index_state(self, forum_id: int) -> tuple[int, int, float, float] | None:
+        if not self.path.exists():
+            return None
+        with closing(sqlite3.connect(self.path)) as database:
+            row = database.execute(
+                "SELECT scanned, skipped, indexed_at, checked_at "
+                "FROM forum_index WHERE forum_id = ?", (forum_id,)
+            ).fetchone()
+            return row
+
+    def load_posts(self, forum_id: int) -> list[ForumPost]:
+        with closing(sqlite3.connect(self.path)) as database:
+            post_rows = database.execute(
+                "SELECT thread_id, title, jump_url, creator_id, creator_name, created_at, "
+                "archived, tags_json, last_message_id FROM forum_posts WHERE forum_id = ?",
+                (forum_id,),
+            ).fetchall()
+            message_rows = database.execute(
+                "SELECT thread_id, message_id, author_id, author_name, content, jump_url "
+                "FROM forum_messages WHERE forum_id = ? ORDER BY message_id",
+                (forum_id,),
+            ).fetchall()
+        messages_by_thread: dict[int, list[SearchMessage]] = {}
+        for thread_id, message_id, author_id, author_name, content, jump_url in message_rows:
+            messages_by_thread.setdefault(thread_id, []).append(
+                SearchMessage(message_id, author_id, author_name, content, jump_url)
+            )
+        return [
+            ForumPost(
+                thread_id=thread_id,
+                title=title,
+                jump_url=jump_url,
+                creator_id=creator_id,
+                creator_name=creator_name,
+                created_at=created_at,
+                archived=bool(archived),
+                tags=json.loads(tags_json),
+                last_message_id=last_message_id,
+                messages=messages_by_thread.get(thread_id, []),
+            )
+            for (thread_id, title, jump_url, creator_id, creator_name, created_at,
+                 archived, tags_json, last_message_id) in post_rows
+        ]
+
+    def thread_metadata(self, forum_id: int) -> dict[int, tuple[str, bool, int | None, str]]:
+        with closing(sqlite3.connect(self.path)) as database:
+            rows = database.execute(
+                "SELECT thread_id, title, archived, last_message_id, tags_json "
+                "FROM forum_posts WHERE forum_id = ?", (forum_id,)
+            ).fetchall()
+        return {
+            thread_id: (title, bool(archived), last_message_id, tags_json)
+            for thread_id, title, archived, last_message_id, tags_json in rows
+        }
+
+    def forum_for_thread(self, thread_id: int) -> int | None:
+        with closing(sqlite3.connect(self.path)) as database:
+            row = database.execute(
+                "SELECT forum_id FROM forum_posts WHERE thread_id = ? LIMIT 1", (thread_id,)
+            ).fetchone()
+        return row[0] if row else None
+
+    def replace_index(self, forum_id: int, guild_id: int, posts: list[ForumPost], skipped: int) -> None:
+        now = time.time()
+        with closing(sqlite3.connect(self.path)) as database, database:
+            database.execute("DELETE FROM forum_messages WHERE forum_id = ?", (forum_id,))
+            database.execute("DELETE FROM forum_posts WHERE forum_id = ?", (forum_id,))
+            self._insert_posts(database, forum_id, posts)
+            database.execute(
+                "INSERT INTO forum_index (forum_id, guild_id, indexed_at, checked_at, scanned, skipped) "
+                "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(forum_id) DO UPDATE SET "
+                "guild_id=excluded.guild_id, indexed_at=excluded.indexed_at, checked_at=excluded.checked_at, "
+                "scanned=excluded.scanned, skipped=excluded.skipped",
+                (forum_id, guild_id, now, now, len(posts), skipped),
+            )
+
+    def update_checked(self, forum_id: int, guild_id: int, skipped: int | None = None) -> None:
+        now = time.time()
+        with closing(sqlite3.connect(self.path)) as database, database:
+            row = database.execute(
+                "SELECT indexed_at, skipped FROM forum_index WHERE forum_id = ?", (forum_id,)
+            ).fetchone()
+            if row is None:
+                return
+            indexed_at, old_skipped = row
+            count = database.execute(
+                "SELECT COUNT(*) FROM forum_posts WHERE forum_id = ?", (forum_id,)
+            ).fetchone()[0]
+            database.execute(
+                "UPDATE forum_index SET guild_id=?, checked_at=?, scanned=?, skipped=? WHERE forum_id=?",
+                (guild_id, now, count, old_skipped if skipped is None else skipped, forum_id),
+            )
+
+    def replace_post(self, forum_id: int, post: ForumPost) -> None:
+        with closing(sqlite3.connect(self.path)) as database, database:
+            database.execute(
+                "DELETE FROM forum_messages WHERE forum_id = ? AND thread_id = ?",
+                (forum_id, post.thread_id),
+            )
+            self._insert_posts(database, forum_id, [post])
+
+    def upsert_post_metadata(self, forum_id: int, post: ForumPost) -> None:
+        with closing(sqlite3.connect(self.path)) as database, database:
+            database.execute(
+                "INSERT INTO forum_posts (forum_id, thread_id, title, jump_url, creator_id, creator_name, "
+                "created_at, archived, tags_json, last_message_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(forum_id, thread_id) DO UPDATE SET title=excluded.title, jump_url=excluded.jump_url, "
+                "creator_id=COALESCE(excluded.creator_id, forum_posts.creator_id), "
+                "creator_name=CASE WHEN excluded.creator_name='' THEN forum_posts.creator_name ELSE excluded.creator_name END, "
+                "created_at=COALESCE(excluded.created_at, forum_posts.created_at), archived=excluded.archived, "
+                "tags_json=excluded.tags_json, last_message_id=COALESCE(excluded.last_message_id, forum_posts.last_message_id)",
+                self._post_values(forum_id, post),
+            )
+
+    def upsert_message(self, forum_id: int, guild_id: int, post: ForumPost, message: SearchMessage) -> None:
+        with closing(sqlite3.connect(self.path)) as database, database:
+            database.execute(
+                "INSERT INTO forum_posts (forum_id, thread_id, title, jump_url, creator_id, creator_name, "
+                "created_at, archived, tags_json, last_message_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(forum_id, thread_id) DO UPDATE SET title=excluded.title, jump_url=excluded.jump_url, "
+                "creator_id=COALESCE(excluded.creator_id, forum_posts.creator_id), "
+                "creator_name=CASE WHEN excluded.creator_name='' THEN forum_posts.creator_name ELSE excluded.creator_name END, "
+                "created_at=COALESCE(excluded.created_at, forum_posts.created_at), archived=excluded.archived, "
+                "tags_json=excluded.tags_json, last_message_id=MAX(COALESCE(forum_posts.last_message_id, 0), "
+                "COALESCE(excluded.last_message_id, 0))",
+                self._post_values(forum_id, post),
+            )
+            database.execute(
+                "INSERT INTO forum_messages (forum_id, thread_id, message_id, author_id, author_name, content, jump_url) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(forum_id, thread_id, message_id) DO UPDATE SET "
+                "author_id=excluded.author_id, author_name=excluded.author_name, content=excluded.content, jump_url=excluded.jump_url",
+                (forum_id, post.thread_id, message.message_id, message.author_id,
+                 message.author_name, message.content, message.jump_url),
+            )
+            database.execute(
+                "UPDATE forum_index SET scanned=(SELECT COUNT(*) FROM forum_posts WHERE forum_id=?) WHERE forum_id=?",
+                (forum_id, forum_id),
+            )
+
+    def update_message_content(self, thread_id: int, message_id: int, content: str) -> int | None:
+        with closing(sqlite3.connect(self.path)) as database, database:
+            row = database.execute(
+                "SELECT forum_id FROM forum_posts WHERE thread_id = ?", (thread_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            forum_id = row[0]
+            database.execute(
+                "UPDATE forum_messages SET content=? WHERE forum_id=? AND thread_id=? AND message_id=?",
+                (content, forum_id, thread_id, message_id),
+            )
+            return forum_id
+
+    def delete_message(self, thread_id: int, message_id: int) -> int | None:
+        with closing(sqlite3.connect(self.path)) as database, database:
+            row = database.execute(
+                "SELECT forum_id FROM forum_posts WHERE thread_id = ?", (thread_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            forum_id = row[0]
+            database.execute(
+                "DELETE FROM forum_messages WHERE forum_id=? AND thread_id=? AND message_id=?",
+                (forum_id, thread_id, message_id),
+            )
+            return forum_id
+
+    def delete_thread(self, forum_id: int, thread_id: int) -> None:
+        with closing(sqlite3.connect(self.path)) as database, database:
+            database.execute(
+                "DELETE FROM forum_messages WHERE forum_id=? AND thread_id=?", (forum_id, thread_id)
+            )
+            database.execute(
+                "DELETE FROM forum_posts WHERE forum_id=? AND thread_id=?", (forum_id, thread_id)
+            )
+
+    def remove_threads_except(self, forum_id: int, thread_ids: set[int]) -> None:
+        existing = self.thread_metadata(forum_id)
+        missing = set(existing) - thread_ids
+        if not missing:
+            return
+        with closing(sqlite3.connect(self.path)) as database, database:
+            for thread_id in missing:
+                database.execute(
+                    "DELETE FROM forum_messages WHERE forum_id=? AND thread_id=?", (forum_id, thread_id)
+                )
+                database.execute(
+                    "DELETE FROM forum_posts WHERE forum_id=? AND thread_id=?", (forum_id, thread_id)
+                )
+
+    @staticmethod
+    def _post_values(forum_id: int, post: ForumPost) -> tuple:
+        return (
+            forum_id, post.thread_id, post.title, post.jump_url, post.creator_id,
+            post.creator_name, post.created_at, int(post.archived),
+            json.dumps(post.tags, ensure_ascii=False), post.last_message_id,
+        )
+
+    @classmethod
+    def _insert_posts(cls, database: sqlite3.Connection, forum_id: int, posts: list[ForumPost]) -> None:
+        for post in posts:
+            database.execute(
+                "INSERT OR REPLACE INTO forum_posts (forum_id, thread_id, title, jump_url, creator_id, creator_name, "
+                "created_at, archived, tags_json, last_message_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                cls._post_values(forum_id, post),
+            )
+            database.executemany(
+                "INSERT OR REPLACE INTO forum_messages "
+                "(forum_id, thread_id, message_id, author_id, author_name, content, jump_url) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (forum_id, post.thread_id, message.message_id, message.author_id,
+                     message.author_name, message.content, message.jump_url)
+                    for message in post.messages
+                ],
+            )
 
 
 def clean_text(value: str, limit: int = 240) -> str:
@@ -55,7 +311,8 @@ def excerpt(value: str, query: str | None, limit: int = 150) -> str:
             value = "…" + value[position - 45:]
             position = 46
         if position >= 0:
-            value = value[max(0, position - 45):max(0, position - 45) + limit]
+            start = max(0, position - 45)
+            value = value[start:start + limit]
             if position > 45:
                 value = "…" + value
             if position + len(query) < len(value):
@@ -71,6 +328,45 @@ def message_text(message: discord.Message) -> str:
     return "\n".join(parts)
 
 
+def raw_message_text(data: dict) -> str:
+    parts = [data.get("content", "")]
+    for embed in data.get("embeds", []):
+        parts.extend((embed.get("title", ""), embed.get("description", "")))
+        parts.extend(
+            field.get("name", "") + " " + field.get("value", "")
+            for field in embed.get("fields", [])
+        )
+    return "\n".join(part for part in parts if part)
+
+
+def search_message(message: discord.Message) -> SearchMessage:
+    return SearchMessage(
+        message_id=message.id,
+        author_id=message.author.id,
+        author_name=message.author.display_name,
+        content=message_text(message),
+        jump_url=message.jump_url,
+    )
+
+
+def post_metadata(thread: discord.Thread, creator_name: str = "", creator_id: int | None = None) -> ForumPost:
+    forum = thread.parent
+    tag_names = {tag.id: tag.name for tag in forum.available_tags} if isinstance(forum, discord.ForumChannel) else {}
+    member = thread.guild.get_member(thread.owner_id) if thread.owner_id else None
+    return ForumPost(
+        thread_id=thread.id,
+        title=thread.name,
+        jump_url=thread.jump_url,
+        creator_id=creator_id if creator_id is not None else thread.owner_id,
+        creator_name=creator_name or (member.display_name if member else ""),
+        created_at=thread.created_at.timestamp() if thread.created_at else None,
+        archived=thread.archived,
+        tags=[tag_names[tag_id] for tag_id in thread.applied_tags if tag_id in tag_names],
+        last_message_id=thread.last_message_id,
+        messages=[],
+    )
+
+
 async def list_forum_threads(forum: discord.ForumChannel) -> list[discord.Thread]:
     threads = {thread.id: thread for thread in forum.threads}
     for thread in await forum.guild.active_threads():
@@ -81,26 +377,54 @@ async def list_forum_threads(forum: discord.ForumChannel) -> list[discord.Thread
     return list(threads.values())
 
 
+async def read_thread(thread: discord.Thread) -> ForumPost:
+    messages = [message async for message in thread.history(limit=None, oldest_first=True)]
+    starter = next((message for message in messages if message.id == thread.id), None)
+    if starter is None:
+        try:
+            starter = await thread.fetch_message(thread.id)
+            messages.insert(0, starter)
+        except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+            pass
+
+    creator_id = thread.owner_id or (starter.author.id if starter else None)
+    post = post_metadata(
+        thread,
+        creator_name=starter.author.display_name if starter else "",
+        creator_id=creator_id,
+    )
+    if not post.creator_name and creator_id:
+        member = thread.guild.get_member(creator_id)
+        post.creator_name = member.display_name if member else "작성자 정보 없음"
+    if not post.creator_name:
+        post.creator_name = "작성자 정보 없음"
+    post.messages = [search_message(message) for message in messages]
+    return post
+
+
+def make_lock(forum_id: int) -> asyncio.Lock:
+    return forum_locks.setdefault(forum_id, asyncio.Lock())
+
+
 async def search_forum(
     forum: discord.ForumChannel,
     query: str | None,
     author: discord.Member | None,
+    store: ForumIndexStore,
     progress=None,
 ) -> tuple[list[ForumHit], int, int]:
     query_folded = query.casefold() if query else None
-    posts, scanned, skipped = await load_forum_index(forum, progress)
+    posts, scanned, skipped = await load_forum_index(forum, store, progress)
     hits: list[ForumHit] = []
     for post in posts:
-        thread = post.thread
-        creator_id = post.creator_id
-        title_matches = bool(query_folded and query_folded in thread.name.casefold())
+        title_matches = bool(query_folded and query_folded in post.title.casefold())
         matching_messages = [
             message for message in post.messages
             if query_folded and query_folded in message.content.casefold()
         ]
         text_matches = title_matches or bool(matching_messages)
         author_messages = [message for message in post.messages if author and message.author_id == author.id]
-        author_matches = bool(author and (creator_id == author.id or author_messages))
+        author_matches = bool(author and (post.creator_id == author.id or author_messages))
 
         if query_folded and not text_matches:
             continue
@@ -111,112 +435,145 @@ async def search_forum(
         if title_matches:
             evidence.append("게시글 제목에서 검색어가 일치해요.")
         for message in matching_messages[:2]:
-            kind = "본문" if message.message_id == thread.id else "댓글"
-            snippet = excerpt(message.content, query, 150)
-            evidence.append(f"[{kind} 위치로 이동]({message.jump_url}) · {clean_text(message.author_name, 60)}: {snippet}")
+            kind = "본문" if message.message_id == post.thread_id else "댓글"
+            evidence.append(
+                f"[{kind} 위치로 이동]({message.jump_url}) · "
+                f"{clean_text(message.author_name, 60)}: {excerpt(message.content, query, 150)}"
+            )
         if author:
-            if creator_id == author.id:
+            if post.creator_id == author.id:
                 evidence.append(f"게시글 작성자 · {author.display_name}")
             for message in author_messages[:2]:
-                if creator_id == author.id and message.message_id == thread.id:
+                if post.creator_id == author.id and message.message_id == post.thread_id:
                     continue
                 evidence.append(
-                    f"[댓글 위치로 이동]({message.jump_url}) · 댓글 작성자 {clean_text(author.display_name, 60)}: "
-                    f"{excerpt(message.content, None, 120)}"
+                    f"[댓글 위치로 이동]({message.jump_url}) · 댓글 작성자 "
+                    f"{clean_text(author.display_name, 60)}: {excerpt(message.content, None, 120)}"
                 )
 
         hits.append(ForumHit(
-            thread=thread,
+            title=post.title,
+            jump_url=post.jump_url,
+            created_at=post.created_at,
+            archived=post.archived,
             creator_name=post.creator_name,
             evidence=evidence[:4],
             tags=post.tags,
             message_count=len(post.messages),
         ))
 
-    hits.sort(key=lambda hit: hit.thread.created_at.timestamp() if hit.thread.created_at else 0, reverse=True)
+    hits.sort(key=lambda hit: hit.created_at or 0, reverse=True)
     return hits, scanned, skipped
 
 
-async def load_forum_index(forum: discord.ForumChannel, progress=None) -> tuple[list[ForumPost], int, int]:
-    cached = forum_cache.get(forum.id)
-    now = time.monotonic()
-    if cached and now - cached[0] < CACHE_SECONDS:
-        return cached[1], cached[2], cached[3]
-
-    lock = forum_locks.setdefault(forum.id, asyncio.Lock())
+async def load_forum_index(
+    forum: discord.ForumChannel,
+    store: ForumIndexStore,
+    progress=None,
+) -> tuple[list[ForumPost], int, int]:
+    lock = make_lock(forum.id)
     async with lock:
-        cached = forum_cache.get(forum.id)
-        now = time.monotonic()
-        if cached and now - cached[0] < CACHE_SECONDS:
-            return cached[1], cached[2], cached[3]
+        state = await asyncio.to_thread(store.index_state, forum.id)
+        # Compare lightweight thread metadata on every request, then read only
+        # the message histories of posts whose last message or details changed.
+        should_reconcile = state is not None
 
-        if progress:
-            await progress("레레가 게시글 목록을 확인 중이에요. 잠시만 기다려 주세요!")
-        threads = await list_forum_threads(forum)
-        estimated_pages = sum(
-            max(1, math.ceil((max(getattr(thread, "total_message_sent", 0) or 0,
-                                   thread.message_count or 0) + 1) / 100))
-            for thread in threads
-        )
-        estimated_seconds = max(3, estimated_pages * 0.25 + len(threads) * 0.25)
+        if state is None:
+            if progress:
+                await progress("레레가 게시글 색인을 처음 만들고 있어요. 글이 많은 게시판은 시간이 걸릴 수 있어요.")
+            threads = await list_forum_threads(forum)
+            estimated_pages = sum(
+                max(1, math.ceil((max(getattr(thread, "total_message_sent", 0) or 0,
+                                       thread.message_count or 0) + 1) / 100))
+                for thread in threads
+            )
+            estimated_seconds = max(3, estimated_pages * 0.25 + len(threads) * 0.25)
 
-        def eta_text(seconds: float) -> str:
-            minutes = math.ceil(seconds / 60)
-            return "1분 이내" if minutes <= 1 else f"약 {minutes}분"
+            def eta_text(seconds: float) -> str:
+                minutes = math.ceil(seconds / 60)
+                return "1분 이내" if minutes <= 1 else f"약 {minutes}분"
 
-        if progress:
-            await progress(f"레레가 글을 찾는 중이에요! (예상 소요시간: {eta_text(estimated_seconds)})\n게시글 0/{len(threads)}개 확인 중")
-
-        tag_names = {tag.id: tag.name for tag in forum.available_tags}
-        posts: list[ForumPost] = []
-        skipped = 0
-        scan_started = time.monotonic()
-        last_progress = scan_started
-        for position, thread in enumerate(threads, 1):
-            try:
-                messages = [message async for message in thread.history(limit=None, oldest_first=True)]
-            except (discord.Forbidden, discord.NotFound, discord.HTTPException):
-                skipped += 1
-                continue
-
-            starter = next((message for message in messages if message.id == thread.id), None)
-            if starter is None:
-                try:
-                    starter = await thread.fetch_message(thread.id)
-                    messages.insert(0, starter)
-                except (discord.Forbidden, discord.NotFound, discord.HTTPException):
-                    # Some older forum topics no longer have an accessible starter message.
-                    pass
-
-            creator_id = thread.owner_id or (starter.author.id if starter else None)
-            creator = forum.guild.get_member(creator_id) if creator_id else None
-            creator_name = starter.author.display_name if starter else creator.display_name if creator else "작성자 정보 없음"
-            posts.append(ForumPost(
-                thread=thread,
-                creator_id=creator_id,
-                creator_name=creator_name,
-                messages=[SearchMessage(
-                    message_id=message.id,
-                    author_id=message.author.id,
-                    author_name=message.author.display_name,
-                    content=message_text(message),
-                    jump_url=message.jump_url,
-                ) for message in messages],
-                tags=[tag_names[tag_id] for tag_id in thread.applied_tags if tag_id in tag_names],
-            ))
-
-            now = time.monotonic()
-            if progress and (position == len(threads) or position % 10 == 0 or now - last_progress >= 8):
-                elapsed = now - scan_started
-                remaining = elapsed / position * (len(threads) - position) if position else estimated_seconds
+            if progress:
                 await progress(
-                    f"레레가 글을 찾는 중이에요! (예상 소요시간: {eta_text(remaining)})\n"
-                    f"게시글 {position}/{len(threads)}개 확인 중"
+                    f"레레가 글 색인을 만들고 있어요! (예상 소요시간: {eta_text(estimated_seconds)})\n"
+                    f"게시글 0/{len(threads)}개 확인 중"
                 )
-                last_progress = now
+            posts: list[ForumPost] = []
+            skipped = 0
+            scan_started = time.monotonic()
+            last_progress = scan_started
+            for position, thread in enumerate(threads, 1):
+                try:
+                    posts.append(await read_thread(thread))
+                except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+                    skipped += 1
+                    continue
+                now = time.monotonic()
+                if progress and (position == len(threads) or position % 10 == 0 or now - last_progress >= 8):
+                    elapsed = now - scan_started
+                    remaining = elapsed / position * (len(threads) - position) if position else estimated_seconds
+                    await progress(
+                        f"레레가 글 색인을 만들고 있어요! (예상 소요시간: {eta_text(remaining)})\n"
+                        f"게시글 {position}/{len(threads)}개 확인 중"
+                    )
+                    last_progress = now
+            await asyncio.to_thread(store.replace_index, forum.id, forum.guild.id, posts, skipped)
+            return posts, len(posts), skipped
 
-        forum_cache[forum.id] = (time.monotonic(), posts, len(posts), skipped)
-        return posts, len(posts), skipped
+        if should_reconcile:
+            await reconcile_forum(forum, store, progress)
+
+        state = await asyncio.to_thread(store.index_state, forum.id)
+        posts = await asyncio.to_thread(store.load_posts, forum.id)
+        if state is None:
+            return [], 0, 0
+        return posts, state[0], state[1]
+
+
+async def reconcile_forum(forum: discord.ForumChannel, store: ForumIndexStore, progress=None) -> None:
+    if progress:
+        await progress("저장된 색인과 새 게시글 목록을 대조하고 있어요.")
+    threads = await list_forum_threads(forum)
+    existing = await asyncio.to_thread(store.thread_metadata, forum.id)
+    current_ids = {thread.id for thread in threads}
+    await asyncio.to_thread(store.remove_threads_except, forum.id, current_ids)
+
+    changed: list[discord.Thread] = []
+    metadata_only: list[ForumPost] = []
+    for thread in threads:
+        post = post_metadata(thread)
+        old = existing.get(thread.id)
+        tags_json = json.dumps(post.tags, ensure_ascii=False)
+        if old is None or (post.last_message_id is not None and old[2] != post.last_message_id):
+            changed.append(thread)
+        elif old[0] != post.title or old[1] != post.archived or old[3] != tags_json:
+            metadata_only.append(post)
+
+    for post in metadata_only:
+        await asyncio.to_thread(store.upsert_post_metadata, forum.id, post)
+
+    skipped = 0
+    for position, thread in enumerate(changed, 1):
+        try:
+            post = await read_thread(thread)
+        except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+            skipped += 1
+            continue
+        await asyncio.to_thread(store.replace_post, forum.id, post)
+        if progress and (position == len(changed) or position % 10 == 0):
+            await progress(
+                f"저장된 색인과 새 정보를 대조하고 있어요.\n"
+                f"변경된 게시글 {position}/{len(changed)}개 갱신 중"
+            )
+
+    await asyncio.to_thread(store.update_checked, forum.id, forum.guild.id, skipped)
+
+
+def post_from_thread_event(thread: discord.Thread, creator_name: str = "") -> ForumPost:
+    post = post_metadata(thread, creator_name=creator_name)
+    if not post.creator_name:
+        post.creator_name = "작성자 정보 없음"
+    return post
 
 
 class SearchResultsView(discord.ui.View):
@@ -266,15 +623,14 @@ class SearchResultsView(discord.ui.View):
             details = [f"게시글 작성자 · {clean_text(hit.creator_name, 80)}"]
             details.extend(hit.evidence)
             embed = discord.Embed(
-                title=clean_text(hit.thread.name, 180),
-                url=hit.thread.jump_url,
+                title=clean_text(hit.title, 180),
+                url=hit.jump_url,
                 description="\n".join(details)[:650],
                 color=discord.Color.blurple(),
             )
-            state = "보관됨" if hit.thread.archived else "진행 중"
-            created = hit.thread.created_at
-            if created:
-                footer = [f"작성일 <t:{int(created.timestamp())}:d>", state,
+            state = "보관됨" if hit.archived else "진행 중"
+            if hit.created_at:
+                footer = [f"작성일 <t:{int(hit.created_at)}:d>", state,
                           f"댓글 포함 메시지 {max(0, hit.message_count - 1)}개"]
             else:
                 footer = [state, f"댓글 포함 메시지 {max(0, hit.message_count - 1)}개"]
@@ -324,7 +680,169 @@ async def post_result_and_remove_progress(
         print(f"Forum search progress cleanup failed ({type(exc).__name__}).", flush=True)
 
 
-def install(bot: discord.Client) -> None:
+def install(bot: discord.Client, data_dir: Path) -> None:
+    store = ForumIndexStore(data_dir / "forum-search.sqlite3")
+    forum_locks.clear()
+    warm_started = False
+
+    async def warm_indices() -> None:
+        nonlocal warm_started
+        if warm_started:
+            return
+        warm_started = True
+        for guild in bot.guilds:
+            for forum in (channel for channel in guild.channels if isinstance(channel, discord.ForumChannel)):
+                try:
+                    _, scanned, skipped = await load_forum_index(
+                        forum,
+                        store,
+                        lambda message: _log_warm_progress(forum.name, message),
+                    )
+                    print(
+                        f"Forum search index ready: #{forum.name} "
+                        f"({scanned} posts, {skipped} skipped).",
+                        flush=True,
+                    )
+                except (discord.HTTPException, sqlite3.Error, OSError) as exc:
+                    print(f"Forum search index warm-up failed for #{forum.name} ({type(exc).__name__}).", flush=True)
+
+    async def on_message(message: discord.Message) -> None:
+        thread = message.channel
+        if not isinstance(thread, discord.Thread) or not isinstance(thread.parent, discord.ForumChannel):
+            return
+        lock = make_lock(thread.parent_id)
+        async with lock:
+            try:
+                if await asyncio.to_thread(store.index_state, thread.parent_id) is None:
+                    return
+                post = post_from_thread_event(thread, message.author.display_name if message.id == thread.id else "")
+                post.last_message_id = max(post.last_message_id or 0, message.id)
+                await asyncio.to_thread(store.upsert_message, thread.parent_id, thread.guild.id, post, search_message(message))
+            except (sqlite3.Error, OSError) as exc:
+                print(f"Forum search index message update failed ({type(exc).__name__}).", flush=True)
+
+    async def on_thread_create(thread: discord.Thread) -> None:
+        if not isinstance(thread.parent, discord.ForumChannel):
+            return
+        lock = make_lock(thread.parent_id)
+        async with lock:
+            try:
+                if await asyncio.to_thread(store.index_state, thread.parent_id) is None:
+                    await asyncio.to_thread(store.upsert_post_metadata, thread.parent_id, post_from_thread_event(thread))
+                    return
+                post = post_from_thread_event(thread)
+                try:
+                    starter = await thread.fetch_message(thread.id)
+                    post.creator_id = starter.author.id
+                    post.creator_name = starter.author.display_name
+                    post.messages = [search_message(starter)]
+                    post.last_message_id = max(post.last_message_id or 0, starter.id)
+                    await asyncio.to_thread(store.replace_post, thread.parent_id, post)
+                    await asyncio.to_thread(store.update_checked, thread.parent_id, thread.guild.id)
+                except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+                    post.last_message_id = None
+                    await asyncio.to_thread(store.upsert_post_metadata, thread.parent_id, post)
+            except (sqlite3.Error, OSError) as exc:
+                print(f"Forum search index thread update failed ({type(exc).__name__}).", flush=True)
+
+    async def on_thread_update(before: discord.Thread, after: discord.Thread) -> None:
+        if not isinstance(after.parent, discord.ForumChannel):
+            return
+        lock = make_lock(after.parent_id)
+        async with lock:
+            try:
+                await asyncio.to_thread(store.upsert_post_metadata, after.parent_id, post_from_thread_event(after))
+            except (sqlite3.Error, OSError) as exc:
+                print(f"Forum search index thread update failed ({type(exc).__name__}).", flush=True)
+
+    async def on_thread_delete(thread: discord.Thread) -> None:
+        forum_id = thread.parent_id
+        if await asyncio.to_thread(store.index_state, forum_id) is None:
+            return
+        lock = make_lock(forum_id)
+        async with lock:
+            try:
+                await asyncio.to_thread(store.delete_thread, forum_id, thread.id)
+            except (sqlite3.Error, OSError) as exc:
+                print(f"Forum search index thread delete failed ({type(exc).__name__}).", flush=True)
+
+    async def on_raw_message_edit(payload: discord.RawMessageUpdateEvent) -> None:
+        thread_id = payload.channel_id
+        channel = bot.get_channel(thread_id)
+        forum_id = channel.parent_id if isinstance(channel, discord.Thread) else None
+        if forum_id is None:
+            forum_id = await asyncio.to_thread(store.forum_for_thread, thread_id)
+        if forum_id is None:
+            return
+        lock = make_lock(forum_id)
+        async with lock:
+            try:
+                if await asyncio.to_thread(store.index_state, forum_id) is None:
+                    return
+                thread = channel if isinstance(channel, discord.Thread) else bot.get_channel(thread_id)
+                if not isinstance(thread, discord.Thread):
+                    if "content" in payload.data or "embeds" in payload.data:
+                        await asyncio.to_thread(
+                            store.update_message_content, thread_id, payload.message_id,
+                            raw_message_text(payload.data),
+                        )
+                    return
+                try:
+                    message = await thread.fetch_message(payload.message_id)
+                    post = post_from_thread_event(thread)
+                    post.last_message_id = max(post.last_message_id or 0, message.id)
+                    await asyncio.to_thread(
+                        store.upsert_message, forum_id, thread.guild.id, post, search_message(message),
+                    )
+                except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+                    if "content" in payload.data or "embeds" in payload.data:
+                        await asyncio.to_thread(
+                            store.update_message_content, thread_id, payload.message_id,
+                            raw_message_text(payload.data),
+                        )
+            except (sqlite3.Error, OSError) as exc:
+                print(f"Forum search index message edit failed ({type(exc).__name__}).", flush=True)
+
+    async def on_raw_message_delete(payload: discord.RawMessageDeleteEvent) -> None:
+        channel = bot.get_channel(payload.channel_id)
+        if isinstance(channel, discord.Thread):
+            forum_id = channel.parent_id
+        else:
+            forum_id = await asyncio.to_thread(store.forum_for_thread, payload.channel_id)
+        if forum_id is None:
+            return
+        lock = make_lock(forum_id)
+        async with lock:
+            try:
+                await asyncio.to_thread(store.delete_message, channel.id, payload.message_id)
+            except (sqlite3.Error, OSError) as exc:
+                print(f"Forum search index message delete failed ({type(exc).__name__}).", flush=True)
+
+    async def on_raw_bulk_message_delete(payload: discord.RawBulkMessageDeleteEvent) -> None:
+        channel = bot.get_channel(payload.channel_id)
+        if isinstance(channel, discord.Thread):
+            forum_id = channel.parent_id
+        else:
+            forum_id = await asyncio.to_thread(store.forum_for_thread, payload.channel_id)
+        if forum_id is None:
+            return
+        lock = make_lock(forum_id)
+        async with lock:
+            try:
+                for message_id in payload.message_ids:
+                    await asyncio.to_thread(store.delete_message, channel.id, message_id)
+            except (sqlite3.Error, OSError) as exc:
+                print(f"Forum search index bulk delete failed ({type(exc).__name__}).", flush=True)
+
+    bot.add_listener(warm_indices, "on_ready")
+    bot.add_listener(on_message, "on_message")
+    bot.add_listener(on_thread_create, "on_thread_create")
+    bot.add_listener(on_thread_update, "on_thread_update")
+    bot.add_listener(on_thread_delete, "on_thread_delete")
+    bot.add_listener(on_raw_message_edit, "on_raw_message_edit")
+    bot.add_listener(on_raw_message_delete, "on_raw_message_delete")
+    bot.add_listener(on_raw_bulk_message_delete, "on_raw_bulk_message_delete")
+
     @bot.tree.command(name="검색", description="포럼 게시글과 댓글을 검색해요!")
     @app_commands.guild_only()
     @app_commands.rename(forum="게시판", query="검색어", author="작성자")
@@ -358,6 +876,7 @@ def install(bot: discord.Client) -> None:
             return
 
         await interaction.response.defer(thinking=True)
+
         async def update_progress(text: str) -> None:
             try:
                 await interaction.edit_original_response(content=text, embeds=[], view=None)
@@ -365,11 +884,11 @@ def install(bot: discord.Client) -> None:
                 pass
 
         try:
-            hits, scanned, skipped = await search_forum(forum, query, author, update_progress)
+            hits, scanned, skipped = await search_forum(forum, query, author, store, update_progress)
         except discord.Forbidden:
             await interaction.edit_original_response(content="게시판을 읽지 못했어요. 채널 권한을 확인해 주세요.")
             return
-        except discord.HTTPException as exc:
+        except (discord.HTTPException, sqlite3.Error, OSError) as exc:
             print(f"Forum search failed ({type(exc).__name__}).", flush=True)
             await interaction.edit_original_response(content="검색 중 문제가 생겼어요. 잠시 후 다시 시도해 주세요.")
             return
@@ -384,3 +903,10 @@ def install(bot: discord.Client) -> None:
         view = SearchResultsView(hits, forum, query, author, scanned, skipped)
         content, embeds = view.render()
         await post_result_and_remove_progress(interaction, content, embeds=embeds, view=view)
+
+
+async def _log_warm_progress(forum_name: str, message: str) -> None:
+    print(f"Forum search warm-up #{forum_name}: {' | '.join(message.splitlines())}", flush=True)
+
+
+forum_locks: dict[int, asyncio.Lock] = {}

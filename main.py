@@ -15,6 +15,7 @@ from urllib.parse import quote
 import whispers
 import mafia_game
 import kitchen_raid as kitchen
+import forum_search
 
 import aiohttp
 import discord
@@ -996,6 +997,7 @@ def format_decimal(value: Decimal) -> str:
 registry = SheetRegistry()
 intents = discord.Intents.none()
 intents.guilds = True
+intents.message_content = True
 bot = commands.Bot(command_prefix=commands.when_mentioned, intents=intents)
 synced_guilds: set[int] = set()
 flat_webhooks: dict[int, discord.Webhook] = {}
@@ -6531,6 +6533,7 @@ async def main() -> None:
 
 whispers.install(bot, registry.selections_path.parent)
 mafia_game.install(bot, registry)
+forum_search.install(bot)
 kitchen.bind(globals())
 
 if __name__ == "__main__":

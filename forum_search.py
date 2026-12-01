@@ -697,12 +697,24 @@ class SearchResultsView(discord.ui.View):
         self.store = store
         self.page = 0
 
-        previous = discord.ui.Button(label="이전", style=discord.ButtonStyle.secondary)
-        previous.callback = self.previous_page
-        self.add_item(previous)
-        following = discord.ui.Button(label="다음", style=discord.ButtonStyle.secondary)
-        following.callback = self.next_page
-        self.add_item(following)
+        self.back_ten = discord.ui.Button(label="<<", style=discord.ButtonStyle.secondary, row=0)
+        self.back_ten.callback = self.previous_ten_pages
+        self.add_item(self.back_ten)
+        self.previous = discord.ui.Button(label="<", style=discord.ButtonStyle.secondary, row=0)
+        self.previous.callback = self.previous_page
+        self.add_item(self.previous)
+        self.following = discord.ui.Button(label=">", style=discord.ButtonStyle.secondary, row=0)
+        self.following.callback = self.next_page
+        self.add_item(self.following)
+        self.forward_ten = discord.ui.Button(label=">>", style=discord.ButtonStyle.secondary, row=0)
+        self.forward_ten.callback = self.next_ten_pages
+        self.add_item(self.forward_ten)
+        self.first = discord.ui.Button(label="맨앞으로", style=discord.ButtonStyle.secondary, row=1)
+        self.first.callback = self.first_page
+        self.add_item(self.first)
+        self.last = discord.ui.Button(label="맨뒤로", style=discord.ButtonStyle.secondary, row=1)
+        self.last.callback = self.last_page
+        self.add_item(self.last)
         self.update_buttons()
 
     async def load_page_avatars(self) -> None:
@@ -744,8 +756,14 @@ class SearchResultsView(discord.ui.View):
         return max(1, (len(self.hits) + self.PAGE_SIZE - 1) // self.PAGE_SIZE)
 
     def update_buttons(self) -> None:
-        self.children[0].disabled = self.page == 0
-        self.children[1].disabled = self.page >= self.page_count - 1
+        at_start = self.page == 0
+        at_end = self.page >= self.page_count - 1
+        self.back_ten.disabled = at_start
+        self.previous.disabled = at_start
+        self.first.disabled = at_start
+        self.following.disabled = at_end
+        self.forward_ten.disabled = at_end
+        self.last.disabled = at_end
 
     def render(self) -> tuple[str, list[discord.Embed]]:
         criteria = []
@@ -806,6 +824,18 @@ class SearchResultsView(discord.ui.View):
     async def next_page(self, interaction: discord.Interaction) -> None:
         await self.change_page(interaction, 1)
 
+    async def previous_ten_pages(self, interaction: discord.Interaction) -> None:
+        await self.change_page(interaction, -10)
+
+    async def next_ten_pages(self, interaction: discord.Interaction) -> None:
+        await self.change_page(interaction, 10)
+
+    async def first_page(self, interaction: discord.Interaction) -> None:
+        await self.change_page(interaction, -self.page)
+
+    async def last_page(self, interaction: discord.Interaction) -> None:
+        await self.change_page(interaction, self.page_count - 1 - self.page)
+
 
 async def post_result_and_remove_progress(
     interaction: discord.Interaction,
@@ -832,8 +862,9 @@ async def post_result_and_remove_progress(
         print(f"Forum search progress cleanup failed ({type(exc).__name__}).", flush=True)
 
 
-def install(bot: discord.Client, data_dir: Path) -> None:
+def install(bot: discord.Client, data_dir: Path) -> asyncio.Event:
     store = ForumIndexStore(data_dir / "forum-search.sqlite3")
+    warm_complete = asyncio.Event()
     forum_locks.clear()
     forum_progress.clear()
     warm_started = False
@@ -841,23 +872,27 @@ def install(bot: discord.Client, data_dir: Path) -> None:
     async def warm_indices() -> None:
         nonlocal warm_started
         if warm_started:
+            await warm_complete.wait()
             return
         warm_started = True
-        for guild in bot.guilds:
-            for forum in (channel for channel in guild.channels if isinstance(channel, discord.ForumChannel)):
-                try:
-                    scanned, skipped = await load_forum_index(
-                        forum,
-                        store,
-                        lambda message: _log_warm_progress(forum.name, message),
-                    )
-                    print(
-                        f"Forum search index ready: #{forum.name} "
-                        f"({scanned} posts, {skipped} skipped).",
-                        flush=True,
-                    )
-                except (discord.HTTPException, sqlite3.Error, OSError) as exc:
-                    print(f"Forum search index warm-up failed for #{forum.name} ({type(exc).__name__}).", flush=True)
+        try:
+            for guild in bot.guilds:
+                for forum in (channel for channel in guild.channels if isinstance(channel, discord.ForumChannel)):
+                    try:
+                        scanned, skipped = await load_forum_index(
+                            forum,
+                            store,
+                            lambda message: _log_warm_progress(forum.name, message),
+                        )
+                        print(
+                            f"Forum search index ready: #{forum.name} "
+                            f"({scanned} posts, {skipped} skipped).",
+                            flush=True,
+                        )
+                    except (discord.HTTPException, sqlite3.Error, OSError) as exc:
+                        print(f"Forum search index warm-up failed for #{forum.name} ({type(exc).__name__}).", flush=True)
+        finally:
+            warm_complete.set()
 
     async def on_message(message: discord.Message) -> None:
         thread = message.channel
@@ -999,7 +1034,7 @@ def install(bot: discord.Client, data_dir: Path) -> None:
     bot.add_listener(on_raw_message_delete, "on_raw_message_delete")
     bot.add_listener(on_raw_bulk_message_delete, "on_raw_bulk_message_delete")
 
-    @bot.tree.command(name="검색", description="포럼 게시글과 댓글을 검색해요!")
+    @bot.tree.command(name="검색", description="원하시는 글을 게시판에서 찾아드릴게요!")
     @app_commands.guild_only()
     @app_commands.rename(forum="게시판", query="검색어", author="작성자")
     @app_commands.describe(
@@ -1060,6 +1095,8 @@ def install(bot: discord.Client, data_dir: Path) -> None:
         await view.load_page_avatars()
         content, embeds = view.render()
         await post_result_and_remove_progress(interaction, content, embeds=embeds, view=view)
+
+    return warm_complete
 
 
 async def _log_warm_progress(forum_name: str, message: str) -> None:

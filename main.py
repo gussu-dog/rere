@@ -16,6 +16,7 @@ import whispers
 import mafia_game
 import kitchen_raid as kitchen
 import forum_search
+import image_gallery
 
 import aiohttp
 import discord
@@ -6534,7 +6535,8 @@ async def main() -> None:
 
 whispers.install(bot, registry.selections_path.parent)
 mafia_game.install(bot, registry)
-forum_search.install(bot, registry.selections_path.parent)
+forum_warm_complete = forum_search.install(bot, registry.selections_path.parent)
+image_gallery.install(bot, registry.selections_path.parent, forum_warm_complete)
 kitchen.bind(globals())
 
 if __name__ == "__main__":

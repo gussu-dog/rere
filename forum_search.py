@@ -3,11 +3,14 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import re
 import sqlite3
 import time
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import discord
 from discord import app_commands
@@ -18,6 +21,7 @@ class SearchMessage:
     message_id: int
     author_id: int
     author_name: str
+    author_avatar_url: str
     content: str
     jump_url: str
 
@@ -29,6 +33,7 @@ class ForumPost:
     jump_url: str
     creator_id: int | None
     creator_name: str
+    creator_avatar_url: str
     created_at: float | None
     archived: bool
     tags: list[str]
@@ -40,9 +45,11 @@ class ForumPost:
 class ForumHit:
     title: str
     jump_url: str
+    creator_id: int | None
     created_at: float | None
     archived: bool
     creator_name: str
+    creator_avatar_url: str
     evidence: list[str]
     tags: list[str]
     message_count: int
@@ -63,7 +70,8 @@ class ForumIndexStore:
                 "CREATE TABLE IF NOT EXISTS forum_posts ("
                 "forum_id INTEGER NOT NULL, thread_id INTEGER NOT NULL, "
                 "title TEXT NOT NULL, jump_url TEXT NOT NULL, creator_id INTEGER, "
-                "creator_name TEXT NOT NULL, created_at REAL, archived INTEGER NOT NULL, "
+                "creator_name TEXT NOT NULL, creator_avatar_url TEXT NOT NULL DEFAULT '', "
+                "created_at REAL, archived INTEGER NOT NULL, "
                 "tags_json TEXT NOT NULL, last_message_id INTEGER, "
                 "PRIMARY KEY (forum_id, thread_id))"
             )
@@ -71,13 +79,24 @@ class ForumIndexStore:
                 "CREATE TABLE IF NOT EXISTS forum_messages ("
                 "forum_id INTEGER NOT NULL, thread_id INTEGER NOT NULL, "
                 "message_id INTEGER NOT NULL, author_id INTEGER NOT NULL, "
-                "author_name TEXT NOT NULL, content TEXT NOT NULL, jump_url TEXT NOT NULL, "
+                "author_name TEXT NOT NULL, author_avatar_url TEXT NOT NULL DEFAULT '', "
+                "content TEXT NOT NULL, jump_url TEXT NOT NULL, "
                 "PRIMARY KEY (forum_id, thread_id, message_id))"
             )
             database.execute(
                 "CREATE INDEX IF NOT EXISTS forum_messages_forum_thread "
                 "ON forum_messages (forum_id, thread_id)"
             )
+            post_columns = {row[1] for row in database.execute("PRAGMA table_info(forum_posts)")}
+            if "creator_avatar_url" not in post_columns:
+                database.execute(
+                    "ALTER TABLE forum_posts ADD COLUMN creator_avatar_url TEXT NOT NULL DEFAULT ''"
+                )
+            message_columns = {row[1] for row in database.execute("PRAGMA table_info(forum_messages)")}
+            if "author_avatar_url" not in message_columns:
+                database.execute(
+                    "ALTER TABLE forum_messages ADD COLUMN author_avatar_url TEXT NOT NULL DEFAULT ''"
+                )
 
     def index_state(self, forum_id: int) -> tuple[int, int, float, float] | None:
         if not self.path.exists():
@@ -140,6 +159,19 @@ class ForumIndexStore:
                 (guild_id, now, count, old_skipped if skipped is None else skipped, forum_id),
             )
 
+    def save_creator_profile(self, forum_id: int, creator_id: int, name: str, avatar_url: str) -> None:
+        with closing(sqlite3.connect(self.path)) as database, database:
+            database.execute(
+                "UPDATE forum_posts SET creator_name=?, creator_avatar_url=? "
+                "WHERE forum_id=? AND creator_id=?",
+                (name, avatar_url, forum_id, creator_id),
+            )
+            database.execute(
+                "UPDATE forum_messages SET author_name=?, author_avatar_url=? "
+                "WHERE forum_id=? AND author_id=? AND message_id=thread_id",
+                (name, avatar_url, forum_id, creator_id),
+            )
+
     def replace_post(self, forum_id: int, post: ForumPost) -> None:
         with closing(sqlite3.connect(self.path)) as database, database:
             database.execute(
@@ -152,10 +184,13 @@ class ForumIndexStore:
         with closing(sqlite3.connect(self.path)) as database, database:
             database.execute(
                 "INSERT INTO forum_posts (forum_id, thread_id, title, jump_url, creator_id, creator_name, "
-                "created_at, archived, tags_json, last_message_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "creator_avatar_url, created_at, archived, tags_json, last_message_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(forum_id, thread_id) DO UPDATE SET title=excluded.title, jump_url=excluded.jump_url, "
                 "creator_id=COALESCE(excluded.creator_id, forum_posts.creator_id), "
                 "creator_name=CASE WHEN excluded.creator_name='' THEN forum_posts.creator_name ELSE excluded.creator_name END, "
+                "creator_avatar_url=CASE WHEN excluded.creator_avatar_url='' THEN forum_posts.creator_avatar_url "
+                "ELSE excluded.creator_avatar_url END, "
                 "created_at=COALESCE(excluded.created_at, forum_posts.created_at), archived=excluded.archived, "
                 "tags_json=excluded.tags_json, last_message_id=COALESCE(excluded.last_message_id, forum_posts.last_message_id)",
                 self._post_values(forum_id, post),
@@ -165,21 +200,26 @@ class ForumIndexStore:
         with closing(sqlite3.connect(self.path)) as database, database:
             database.execute(
                 "INSERT INTO forum_posts (forum_id, thread_id, title, jump_url, creator_id, creator_name, "
-                "created_at, archived, tags_json, last_message_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "creator_avatar_url, created_at, archived, tags_json, last_message_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(forum_id, thread_id) DO UPDATE SET title=excluded.title, jump_url=excluded.jump_url, "
                 "creator_id=COALESCE(excluded.creator_id, forum_posts.creator_id), "
                 "creator_name=CASE WHEN excluded.creator_name='' THEN forum_posts.creator_name ELSE excluded.creator_name END, "
+                "creator_avatar_url=CASE WHEN excluded.creator_avatar_url='' THEN forum_posts.creator_avatar_url "
+                "ELSE excluded.creator_avatar_url END, "
                 "created_at=COALESCE(excluded.created_at, forum_posts.created_at), archived=excluded.archived, "
                 "tags_json=excluded.tags_json, last_message_id=MAX(COALESCE(forum_posts.last_message_id, 0), "
                 "COALESCE(excluded.last_message_id, 0))",
                 self._post_values(forum_id, post),
             )
             database.execute(
-                "INSERT INTO forum_messages (forum_id, thread_id, message_id, author_id, author_name, content, jump_url) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(forum_id, thread_id, message_id) DO UPDATE SET "
-                "author_id=excluded.author_id, author_name=excluded.author_name, content=excluded.content, jump_url=excluded.jump_url",
+                "INSERT INTO forum_messages (forum_id, thread_id, message_id, author_id, author_name, "
+                "author_avatar_url, content, jump_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(forum_id, thread_id, message_id) DO UPDATE SET "
+                "author_id=excluded.author_id, author_name=excluded.author_name, "
+                "author_avatar_url=excluded.author_avatar_url, content=excluded.content, jump_url=excluded.jump_url",
                 (forum_id, post.thread_id, message.message_id, message.author_id,
-                 message.author_name, message.content, message.jump_url),
+                 message.author_name, message.author_avatar_url, message.content, message.jump_url),
             )
             database.execute(
                 "UPDATE forum_index SET scanned=(SELECT COUNT(*) FROM forum_posts WHERE forum_id=?) WHERE forum_id=?",
@@ -241,7 +281,7 @@ class ForumIndexStore:
     def _post_values(forum_id: int, post: ForumPost) -> tuple:
         return (
             forum_id, post.thread_id, post.title, post.jump_url, post.creator_id,
-            post.creator_name, post.created_at, int(post.archived),
+            post.creator_name, post.creator_avatar_url, post.created_at, int(post.archived),
             json.dumps(post.tags, ensure_ascii=False), post.last_message_id,
         )
 
@@ -250,22 +290,24 @@ class ForumIndexStore:
         for post in posts:
             database.execute(
                 "INSERT OR REPLACE INTO forum_posts (forum_id, thread_id, title, jump_url, creator_id, creator_name, "
-                "created_at, archived, tags_json, last_message_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "creator_avatar_url, created_at, archived, tags_json, last_message_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 cls._post_values(forum_id, post),
             )
             database.executemany(
                 "INSERT OR REPLACE INTO forum_messages "
-                "(forum_id, thread_id, message_id, author_id, author_name, content, jump_url) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "(forum_id, thread_id, message_id, author_id, author_name, author_avatar_url, content, jump_url) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 [
                     (forum_id, post.thread_id, message.message_id, message.author_id,
-                     message.author_name, message.content, message.jump_url)
+                     message.author_name, message.author_avatar_url, message.content, message.jump_url)
                     for message in post.messages
                 ],
             )
 
 
 def clean_text(value: str, limit: int = 240) -> str:
+    value = re.sub(r"<a?:[A-Za-z0-9_]+:\d+>", "", value)
     value = " ".join(value.split())
     value = discord.utils.escape_mentions(discord.utils.escape_markdown(value))
     return value if len(value) <= limit else value[: limit - 1] + "…"
@@ -312,31 +354,31 @@ def search_saved_index(
 
         evidence: list[str] = []
         if current["title_matches"]:
-            evidence.append("게시글 제목에서 검색어가 일치해요.")
+            evidence.append("제목에서 검색어 일치")
         for message in current["query_messages"]:
             kind = "본문" if message.message_id == current["thread_id"] else "댓글"
             evidence.append(
-                f"[{kind} 위치로 이동]({message.jump_url}) · "
-                f"{clean_text(message.author_name, 60)}: {excerpt(message.content, query, 150)}"
+                f"[{kind} 보기]({message.jump_url}) · {clean_text(message.author_name, 60)}\n"
+                f"> {excerpt(message.content, query, 150)}"
             )
         if author_id is not None:
-            if current["creator_id"] == author_id:
-                evidence.append(f"게시글 작성자 · {clean_text(author_name or '', 80)}")
             for message in current["author_messages"]:
                 if current["creator_id"] == author_id and message.message_id == current["thread_id"]:
                     continue
                 evidence.append(
-                    f"[댓글 위치로 이동]({message.jump_url}) · 댓글 작성자 "
-                    f"{clean_text(author_name or message.author_name, 60)}: "
-                    f"{excerpt(message.content, None, 120)}"
+                    f"[댓글 보기]({message.jump_url}) · "
+                    f"{clean_text(author_name or message.author_name, 60)}\n"
+                    f"> {excerpt(message.content, None, 120)}"
                 )
 
         hits.append(ForumHit(
             title=current["title"],
             jump_url=current["jump_url"],
+            creator_id=current["creator_id"],
             created_at=current["created_at"],
             archived=current["archived"],
             creator_name=current["creator_name"],
+            creator_avatar_url=current["creator_avatar_url"],
             evidence=evidence[:4],
             tags=current["tags"],
             message_count=current["message_count"],
@@ -345,8 +387,8 @@ def search_saved_index(
     with closing(sqlite3.connect(store.path)) as database:
         cursor = database.execute(
             "SELECT p.thread_id, p.title, p.jump_url, p.creator_id, p.creator_name, "
-            "p.created_at, p.archived, p.tags_json, m.message_id, m.author_id, "
-            "m.author_name, m.content, m.jump_url "
+            "p.created_at, p.archived, p.tags_json, p.creator_avatar_url, "
+            "m.message_id, m.author_id, m.author_name, m.author_avatar_url, m.content, m.jump_url "
             "FROM forum_posts AS p LEFT JOIN forum_messages AS m "
             "ON m.forum_id=p.forum_id AND m.thread_id=p.thread_id "
             "WHERE p.forum_id=? ORDER BY COALESCE(p.created_at, 0) DESC, p.thread_id, m.message_id",
@@ -355,8 +397,8 @@ def search_saved_index(
         while rows := cursor.fetchmany(100):
             for row in rows:
                 (thread_id, title, jump_url, creator_id, creator_name, created_at,
-                 archived, tags_json, message_id, message_author_id, message_author_name,
-                 content, message_jump_url) = row
+                 archived, tags_json, creator_avatar_url, message_id, message_author_id,
+                 message_author_name, message_author_avatar_url, content, message_jump_url) = row
                 if current_thread_id != thread_id:
                     finish_post()
                     current_thread_id = thread_id
@@ -366,6 +408,7 @@ def search_saved_index(
                         "jump_url": jump_url,
                         "creator_id": creator_id,
                         "creator_name": creator_name,
+                        "creator_avatar_url": creator_avatar_url or "",
                         "created_at": created_at,
                         "archived": bool(archived),
                         "tags": json.loads(tags_json),
@@ -379,8 +422,11 @@ def search_saved_index(
                 current["message_count"] += 1
                 content = content or ""
                 message = SearchMessage(
-                    message_id, message_author_id, message_author_name, content, message_jump_url
+                    message_id, message_author_id, message_author_name,
+                    message_author_avatar_url or "", content, message_jump_url,
                 )
+                if message_id == thread_id and not current["creator_avatar_url"]:
+                    current["creator_avatar_url"] = message_author_avatar_url or ""
                 if query_folded and query_folded in content.casefold() and len(current["query_messages"]) < 2:
                     current["query_messages"].append(message)
                 if author_id is not None and message_author_id == author_id and len(current["author_messages"]) < 2:
@@ -418,6 +464,7 @@ def search_message(message: discord.Message) -> SearchMessage:
         message_id=message.id,
         author_id=message.author.id,
         author_name=message.author.display_name,
+        author_avatar_url=str(message.author.display_avatar.url),
         content=message_text(message),
         jump_url=message.jump_url,
     )
@@ -433,6 +480,7 @@ def post_metadata(thread: discord.Thread, creator_name: str = "", creator_id: in
         jump_url=thread.jump_url,
         creator_id=creator_id if creator_id is not None else thread.owner_id,
         creator_name=creator_name or (member.display_name if member else ""),
+        creator_avatar_url=str(member.display_avatar.url) if member else "",
         created_at=thread.created_at.timestamp() if thread.created_at else None,
         archived=thread.archived,
         tags=[tag_names[tag_id] for tag_id in thread.applied_tags if tag_id in tag_names],
@@ -472,6 +520,8 @@ async def read_thread(thread: discord.Thread) -> ForumPost:
         post.creator_name = member.display_name if member else "작성자 정보 없음"
     if not post.creator_name:
         post.creator_name = "작성자 정보 없음"
+    if starter:
+        post.creator_avatar_url = str(starter.author.display_avatar.url)
     post.messages = [search_message(message) for message in messages]
     return post
 
@@ -503,6 +553,8 @@ async def load_forum_index(
     store: ForumIndexStore,
     progress=None,
 ) -> tuple[int, int]:
+    if progress:
+        await progress("레레가 게시판을 살펴보고 있어요!")
     lock = make_lock(forum.id)
     async with lock:
         state = await asyncio.to_thread(store.index_state, forum.id)
@@ -512,7 +564,7 @@ async def load_forum_index(
 
         if state is None:
             if progress:
-                await progress("레레가 게시글 색인을 처음 만들고 있어요. 글이 많은 게시판은 시간이 걸릴 수 있어요.")
+                await progress("레레가 이 게시판을 처음 살펴보고 있어요. 글이 많으면 조금 걸릴 수 있어요.")
             threads = await list_forum_threads(forum)
             estimated_pages = sum(
                 max(1, math.ceil((max(getattr(thread, "total_message_sent", 0) or 0,
@@ -527,8 +579,8 @@ async def load_forum_index(
 
             if progress:
                 await progress(
-                    f"레레가 글 색인을 만들고 있어요! (예상 소요시간: {eta_text(estimated_seconds)})\n"
-                    f"게시글 0/{len(threads)}개 확인 중"
+                    f"레레가 글을 찾고 있어요! 예상 소요시간은 {eta_text(estimated_seconds)}예요.\n"
+                    f"살펴본 게시글: 0/{len(threads)}"
                 )
             await asyncio.to_thread(store.begin_index, forum.id)
             scanned = 0
@@ -548,8 +600,8 @@ async def load_forum_index(
                     elapsed = now - scan_started
                     remaining = elapsed / position * (len(threads) - position) if position else estimated_seconds
                     await progress(
-                        f"레레가 글 색인을 만들고 있어요! (예상 소요시간: {eta_text(remaining)})\n"
-                        f"게시글 {position}/{len(threads)}개 확인 중"
+                        f"레레가 글을 찾고 있어요! 예상 소요시간은 {eta_text(remaining)}예요.\n"
+                        f"살펴본 게시글: {position}/{len(threads)}"
                     )
                     last_progress = now
             await asyncio.to_thread(store.finish_index, forum.id, forum.guild.id, scanned, skipped)
@@ -566,7 +618,7 @@ async def load_forum_index(
 
 async def reconcile_forum(forum: discord.ForumChannel, store: ForumIndexStore, progress=None) -> None:
     if progress:
-        await progress("저장된 색인과 새 게시글 목록을 대조하고 있어요.")
+        await progress("레레가 새 글이나 바뀐 글이 있는지 살펴보고 있어요!")
     threads = await list_forum_threads(forum)
     existing = await asyncio.to_thread(store.thread_metadata, forum.id)
     current_ids = {thread.id for thread in threads}
@@ -596,8 +648,8 @@ async def reconcile_forum(forum: discord.ForumChannel, store: ForumIndexStore, p
         await asyncio.to_thread(store.replace_post, forum.id, post)
         if progress and (position == len(changed) or position % 10 == 0):
             await progress(
-                f"저장된 색인과 새 정보를 대조하고 있어요.\n"
-                f"변경된 게시글 {position}/{len(changed)}개 갱신 중"
+                f"레레가 새 글을 확인하고 있어요!\n"
+                f"확인한 글: {position}/{len(changed)}"
             )
 
     await asyncio.to_thread(store.update_checked, forum.id, forum.guild.id, skipped)
@@ -614,7 +666,7 @@ class SearchResultsView(discord.ui.View):
     PAGE_SIZE = 5
 
     def __init__(self, hits: list[ForumHit], forum: discord.ForumChannel, query: str | None,
-                 author: discord.Member | None, scanned: int, skipped: int):
+                 author: discord.Member | None, scanned: int, skipped: int, store: ForumIndexStore):
         super().__init__(timeout=300)
         self.hits = hits
         self.forum = forum
@@ -622,6 +674,7 @@ class SearchResultsView(discord.ui.View):
         self.author = author
         self.scanned = scanned
         self.skipped = skipped
+        self.store = store
         self.page = 0
 
         previous = discord.ui.Button(label="이전", style=discord.ButtonStyle.secondary)
@@ -631,6 +684,40 @@ class SearchResultsView(discord.ui.View):
         following.callback = self.next_page
         self.add_item(following)
         self.update_buttons()
+
+    async def load_page_avatars(self) -> None:
+        start = self.page * self.PAGE_SIZE
+        for hit in self.hits[start:start + self.PAGE_SIZE]:
+            if hit.creator_avatar_url or not hit.creator_id:
+                continue
+            member = self.forum.guild.get_member(hit.creator_id)
+            if member is None:
+                try:
+                    member = await self.forum.guild.fetch_member(hit.creator_id)
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    thread = self.forum.guild.get_thread(hit.thread_id)
+                    if thread is None:
+                        try:
+                            channel = await self.forum.guild.fetch_channel(hit.thread_id)
+                            thread = channel if isinstance(channel, discord.Thread) else None
+                        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                            thread = None
+                    if thread is None:
+                        continue
+                    try:
+                        starter = await thread.fetch_message(hit.thread_id)
+                    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                        continue
+                    member = starter.author
+            hit.creator_name = member.display_name
+            hit.creator_avatar_url = str(member.display_avatar.url)
+            await asyncio.to_thread(
+                self.store.save_creator_profile,
+                self.forum.id,
+                hit.creator_id,
+                hit.creator_name,
+                hit.creator_avatar_url,
+            )
 
     @property
     def page_count(self) -> int:
@@ -646,7 +733,7 @@ class SearchResultsView(discord.ui.View):
             criteria.append(f"검색어: {clean_text(self.query, 80)}")
         if self.author:
             criteria.append(f"작성자: {clean_text(self.author.display_name, 80)}")
-        summary = f"#{self.forum.name} · {' · '.join(criteria)} · 게시글 {len(self.hits)}개"
+        summary = f"#{self.forum.name} · {' · '.join(criteria)} · 검색 결과 {len(self.hits)}개"
         if self.skipped:
             summary += f" · 읽지 못한 게시글 {self.skipped}개 제외"
 
@@ -654,33 +741,44 @@ class SearchResultsView(discord.ui.View):
         page_hits = self.hits[start:start + self.PAGE_SIZE]
         embeds: list[discord.Embed] = []
         for hit in page_hits:
-            details = [f"게시글 작성자 · {clean_text(hit.creator_name, 80)}"]
-            details.extend(hit.evidence)
+            avatar_url = hit.creator_avatar_url
+            if not avatar_url and hit.creator_id:
+                member = self.forum.guild.get_member(hit.creator_id)
+                if member:
+                    avatar_url = str(member.display_avatar.url)
             embed = discord.Embed(
                 title=clean_text(hit.title, 180),
                 url=hit.jump_url,
-                description="\n".join(details)[:650],
+                description="\n\n".join(hit.evidence)[:900] or "게시글 작성자와 일치해요.",
                 color=discord.Color.blurple(),
             )
+            embed.set_author(
+                name=clean_text(hit.creator_name or "작성자 정보 없음", 80),
+                icon_url=avatar_url or None,
+            )
             state = "보관됨" if hit.archived else "진행 중"
+            footer = []
             if hit.created_at:
-                footer = [f"작성일 <t:{int(hit.created_at)}:d>", state,
-                          f"댓글 포함 메시지 {max(0, hit.message_count - 1)}개"]
-            else:
-                footer = [state, f"댓글 포함 메시지 {max(0, hit.message_count - 1)}개"]
+                post_date = datetime.fromtimestamp(
+                    hit.created_at, ZoneInfo("Asia/Seoul")
+                ).strftime("%Y.%m.%d")
+                footer.append(post_date)
+            footer.extend((f"댓글 {max(0, hit.message_count - 1)}개", state))
             if hit.tags:
                 footer.append("태그 · " + ", ".join(hit.tags))
             embed.set_footer(text=" · ".join(footer)[:200])
             embeds.append(embed)
 
-        content = f"{summary} · 전체 게시글 {self.scanned}개 확인 · {self.page + 1}/{self.page_count}페이지"
+        content = f"{summary} · {self.page + 1}/{self.page_count}페이지"
         return content, embeds
 
     async def change_page(self, interaction: discord.Interaction, delta: int) -> None:
+        await interaction.response.defer()
         self.page = max(0, min(self.page_count - 1, self.page + delta))
         self.update_buttons()
+        await self.load_page_avatars()
         content, embeds = self.render()
-        await interaction.response.edit_message(content=content, embeds=embeds, view=self)
+        await interaction.edit_original_response(content=content, embeds=embeds, view=self)
 
     async def previous_page(self, interaction: discord.Interaction) -> None:
         await self.change_page(interaction, -1)
@@ -751,6 +849,8 @@ def install(bot: discord.Client, data_dir: Path) -> None:
                     return
                 post = post_from_thread_event(thread, message.author.display_name if message.id == thread.id else "")
                 post.last_message_id = max(post.last_message_id or 0, message.id)
+                if message.id == thread.id:
+                    post.creator_avatar_url = str(message.author.display_avatar.url)
                 await asyncio.to_thread(store.upsert_message, thread.parent_id, thread.guild.id, post, search_message(message))
             except (sqlite3.Error, OSError) as exc:
                 print(f"Forum search index message update failed ({type(exc).__name__}).", flush=True)
@@ -769,6 +869,7 @@ def install(bot: discord.Client, data_dir: Path) -> None:
                     starter = await thread.fetch_message(thread.id)
                     post.creator_id = starter.author.id
                     post.creator_name = starter.author.display_name
+                    post.creator_avatar_url = str(starter.author.display_avatar.url)
                     post.messages = [search_message(starter)]
                     post.last_message_id = max(post.last_message_id or 0, starter.id)
                     await asyncio.to_thread(store.replace_post, thread.parent_id, post)
@@ -934,7 +1035,8 @@ def install(bot: discord.Client, data_dir: Path) -> None:
             await post_result_and_remove_progress(interaction, content)
             return
 
-        view = SearchResultsView(hits, forum, query, author, scanned, skipped)
+        view = SearchResultsView(hits, forum, query, author, scanned, skipped, store)
+        await view.load_page_avatars()
         content, embeds = view.render()
         await post_result_and_remove_progress(interaction, content, embeds=embeds, view=view)
 

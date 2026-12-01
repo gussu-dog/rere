@@ -335,7 +335,6 @@ def search_saved_index(
     forum_id: int,
     query: str | None,
     author_id: int | None,
-    author_name: str | None,
 ) -> tuple[list[ForumHit], int, int]:
     query_folded = query.casefold() if query else None
     hits: list[ForumHit] = []
@@ -346,9 +345,7 @@ def search_saved_index(
         if current is None:
             return
         query_matches = current["title_matches"] or bool(current["query_messages"])
-        author_matches = author_id is None or (
-            current["creator_id"] == author_id or bool(current["author_messages"])
-        )
+        author_matches = author_id is None or current["creator_id"] == author_id
         if (query_folded and not query_matches) or not author_matches:
             return
 
@@ -361,16 +358,6 @@ def search_saved_index(
                 f"[{kind} 보기]({message.jump_url}) · {clean_text(message.author_name, 60)}\n"
                 f"> {excerpt(message.content, query, 150)}"
             )
-        if author_id is not None:
-            for message in current["author_messages"]:
-                if current["creator_id"] == author_id and message.message_id == current["thread_id"]:
-                    continue
-                evidence.append(
-                    f"[댓글 보기]({message.jump_url}) · "
-                    f"{clean_text(author_name or message.author_name, 60)}\n"
-                    f"> {excerpt(message.content, None, 120)}"
-                )
-
         hits.append(ForumHit(
             title=current["title"],
             jump_url=current["jump_url"],
@@ -414,7 +401,6 @@ def search_saved_index(
                         "tags": json.loads(tags_json),
                         "title_matches": bool(query_folded and query_folded in title.casefold()),
                         "query_messages": [],
-                        "author_messages": [],
                         "message_count": 0,
                     }
                 if message_id is None:
@@ -429,8 +415,6 @@ def search_saved_index(
                     current["creator_avatar_url"] = message_author_avatar_url or ""
                 if query_folded and query_folded in content.casefold() and len(current["query_messages"]) < 2:
                     current["query_messages"].append(message)
-                if author_id is not None and message_author_id == author_id and len(current["author_messages"]) < 2:
-                    current["author_messages"].append(message)
         finish_post()
         state = database.execute(
             "SELECT scanned, skipped FROM forum_index WHERE forum_id = ?", (forum_id,)
@@ -568,7 +552,6 @@ async def search_forum(
         forum.id,
         query,
         author.id if author else None,
-        author.display_name if author else None,
     )
 
 
@@ -1022,7 +1005,7 @@ def install(bot: discord.Client, data_dir: Path) -> None:
     @app_commands.describe(
         forum="검색할 포럼 게시판",
         query="게시글 제목·본문·댓글에서 찾을 단어 또는 문구",
-        author="게시글이나 댓글 작성자로 찾을 사람",
+        author="검색 결과에 포함할 게시글 작성자",
     )
     async def search(
         interaction: discord.Interaction,

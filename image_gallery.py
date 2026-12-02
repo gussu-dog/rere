@@ -18,6 +18,7 @@ from discord import app_commands
 IMAGE_EXTENSIONS = {
     ".apng", ".avif", ".bmp", ".gif", ".jpeg", ".jpg", ".png", ".tif", ".tiff", ".webp",
 }
+EXCLUDED_CHANNEL_NAME = "일반"
 
 
 @dataclass
@@ -179,6 +180,15 @@ class ImageIndexStore:
             database.execute("DELETE FROM image_items WHERE source_id=?", (source_id,))
             database.execute("DELETE FROM image_sources WHERE source_id=?", (source_id,))
 
+    def delete_parent(self, guild_id: int, parent_id: int) -> None:
+        with closing(sqlite3.connect(self.path)) as database, database:
+            database.execute(
+                "DELETE FROM image_items WHERE guild_id=? AND parent_id=?", (guild_id, parent_id)
+            )
+            database.execute(
+                "DELETE FROM image_sources WHERE guild_id=? AND parent_id=?", (guild_id, parent_id)
+            )
+
 
 @dataclass(frozen=True)
 class ImageAsset:
@@ -227,6 +237,10 @@ def can_read_history(channel: discord.abc.GuildChannel, member: discord.Member) 
     return permissions.view_channel and permissions.read_message_history
 
 
+def is_excluded_parent(channel: discord.abc.GuildChannel) -> bool:
+    return channel.name.casefold() == EXCLUDED_CHANNEL_NAME.casefold()
+
+
 def _message_record(message: discord.Message) -> dict:
     return {
         "message_id": message.id,
@@ -242,7 +256,10 @@ async def _image_sources(
     guild: discord.Guild,
     bot_member: discord.Member,
 ) -> tuple[list[tuple[discord.abc.GuildChannel, discord.abc.GuildChannel]], int]:
-    roots: list[discord.abc.GuildChannel] = [*guild.text_channels, *guild.forums]
+    roots: list[discord.abc.GuildChannel] = [
+        channel for channel in [*guild.text_channels, *guild.forums]
+        if not is_excluded_parent(channel)
+    ]
     sources: dict[int, tuple[discord.abc.GuildChannel, discord.abc.GuildChannel]] = {}
     skipped = 0
 
@@ -259,6 +276,8 @@ async def _image_sources(
             return
         parent = thread.parent or guild.get_channel(thread.parent_id)
         if not isinstance(parent, (discord.TextChannel, discord.ForumChannel)):
+            return
+        if is_excluded_parent(parent):
             return
         if not can_read_history(parent, bot_member):
             return
@@ -529,6 +548,9 @@ def install(bot: discord.Client, data_dir: Path, forum_warm_complete: asyncio.Ev
             await forum_warm_complete.wait()
         for guild in bot.guilds:
             await asyncio.to_thread(store.begin_guild_scan, guild.id)
+            for channel in [*guild.text_channels, *guild.forums]:
+                if is_excluded_parent(channel):
+                    await asyncio.to_thread(store.delete_parent, guild.id, channel.id)
             bot_member = guild.me
             if bot_member is None:
                 await asyncio.to_thread(store.finish_guild_scan, guild.id, 0, 1)
@@ -617,6 +639,9 @@ def install(bot: discord.Client, data_dir: Path, forum_warm_complete: asyncio.Ev
             parent = source
         else:
             # Voice, stage, category, and other non-text channels are deliberately excluded.
+            return
+        if is_excluded_parent(parent):
+            await asyncio.to_thread(store.delete_message, source.id, message.id)
             return
         record = _message_record(message)
         try:

@@ -8,7 +8,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 import discord
@@ -69,6 +69,9 @@ class ImageIndexStore:
                 "CREATE INDEX IF NOT EXISTS image_items_parent "
                 "ON image_items (guild_id, parent_id)"
             )
+            # Remove link-preview images indexed by older versions. Only
+            # actual message attachments belong in the user image gallery.
+            database.execute("DELETE FROM image_items WHERE asset_key LIKE 'embed:%'")
 
     def begin_guild_scan(self, guild_id: int) -> None:
         with closing(sqlite3.connect(self.path)) as database, database:
@@ -184,11 +187,6 @@ class ImageAsset:
     filename: str
 
 
-def _url_filename(url: str) -> str:
-    name = unquote(urlsplit(url).path.rsplit("/", 1)[-1])
-    return name or "이미지"
-
-
 def _is_image(filename: str, content_type: str | None, url: str) -> bool:
     if content_type and content_type.casefold().startswith("image/"):
         return True
@@ -207,13 +205,6 @@ def message_assets(message: discord.Message) -> list[ImageAsset]:
             continue
         seen.add(url)
         result.append(ImageAsset(f"attachment:{attachment.id}", url, attachment.filename or "이미지"))
-    for index, embed in enumerate(message.embeds):
-        image = getattr(embed, "image", None)
-        url = str(getattr(image, "url", "") or "")
-        if not url or url in seen:
-            continue
-        seen.add(url)
-        result.append(ImageAsset(f"embed:{index}", url, _url_filename(url)))
     return result
 
 

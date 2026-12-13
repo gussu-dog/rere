@@ -2175,19 +2175,18 @@ def render_combat_status_png(session: CombatSession) -> bytes | None:
 
     footer_height = 35 + len(status_rows) * 19 + (22 if extra_note else 0)
     height = map_top + map_height + footer_height + 20
-    image = Image.new("RGBA", (width, height), "#0f1d19")
+    image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(image, "RGBA")
     font_title = combat_image_font(18)
     font_small = combat_image_font(12)
     font_body = combat_image_font(14)
-    draw.rounded_rectangle((0, 0, width - 1, height - 1), radius=18, fill="#10231f", outline="#315147", width=2)
     draw.text((margin, 15), f"레이드 · {enemy_name}", font=font_title, fill="#f0f4ee")
     draw.text((width - margin, 17), f"{session.round_number}라운드", font=font_body, fill="#f0bd65", anchor="ra")
     draw.text((margin, 43), "현재 차례", font=font_small, fill="#a8b9b0")
     draw.text((margin + 57, 42), current_name, font=font_body, fill="#79d6a1")
 
     boss_box = (margin, 66, width - margin, 116)
-    draw.rounded_rectangle(boss_box, radius=11, fill="#332723")
+    draw.line((margin, boss_box[3], width - margin, boss_box[3]), fill="#78908688", width=1)
     draw.text((margin + 12, 78), main_enemy.character_name if main_enemy else "전투 중", font=font_body, fill="#fff4eb")
     detail_parts = []
     if main_enemy and main_enemy.armor:
@@ -2209,9 +2208,9 @@ def render_combat_status_png(session: CombatSession) -> bytes | None:
 
     map_left, map_right = margin, width - margin
     draw.rounded_rectangle((map_left, map_top, map_right, map_top + map_height), radius=10,
-                           fill="#172822", outline="#315147", width=1)
+                           outline="#789086aa", width=1)
     main_enemy_positions = [enemy.position for enemy in distance_enemies]
-    band_colors = {"먼": "#192e29", "보통": "#1d382d", "근": "#24402f"}
+    band_colors = {"먼": (25, 46, 41, 86), "보통": (29, 56, 45, 96), "근": (36, 64, 47, 108)}
     for slot, position in enumerate(positions):
         x0 = map_left + slot * tile_width
         x1 = map_left + (slot + 1) * tile_width
@@ -2313,7 +2312,7 @@ def render_combat_status_png(session: CombatSession) -> bytes | None:
     draw.ellipse((margin + 215, legend_y - 6, margin + 227, legend_y + 6), outline="#79d6a1", width=2)
     draw.text((margin + 234, legend_y - 1), "현재 차례", font=font_small, fill="#d7e0d9", anchor="lm")
     output = io.BytesIO()
-    image.convert("RGB").save(output, format="PNG", optimize=True)
+    image.save(output, format="PNG", optimize=True)
     return output.getvalue()
 
 

@@ -4617,7 +4617,10 @@ class CombatView(CombatActionView):
             append_combat_log(session, log)
             session.recent_logs = session.recent_logs[-COMBAT_RECENT_LOG_LIMIT:]
             session.briefing = f"{current.character_name}의 이동 판정 결과를 적용하고 있어요."
-            await interaction.message.edit(content=render_combat_session(session), view=None)
+            image_file = combat_status_image_file(session)
+            image_kwargs = ({"embeds": [], "attachments": [image_file]} if image_file else
+                            {"embeds": [], "attachments": []} if session.mode == "레이드" and session.phase == "combat" else {})
+            await interaction.message.edit(content=render_combat_session(session), view=None, **image_kwargs)
             await asyncio.sleep(0.7)
             movement = f"{target.character_name} 쪽으로 거리를 좁혔어요" if direction < 0 else f"{target.character_name}에게서 거리를 넓혔어요"
             if current.madness == "도주":

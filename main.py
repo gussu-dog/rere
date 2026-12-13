@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
+import math
 import os
 import random
 import re
+import subprocess
 import time
 from dataclasses import dataclass, field, replace
 from decimal import Decimal, DivisionByZero, InvalidOperation
@@ -22,6 +25,10 @@ import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except ImportError:
+    Image = ImageDraw = ImageFont = None
 
 
 def load_local_env() -> None:
@@ -1997,6 +2004,331 @@ def render_combat_field(session: CombatSession) -> str:
     return "--------\n" + "\n".join(lines) + ("\n※ 검은 낙인" if marked else "") + "\n--------"
 
 
+_COMBAT_FONT_CACHE: dict[int, Any] = {}
+_COMBAT_FONT_PATHS = (
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJKkr-Regular.otf",
+    "/usr/share/fonts/truetype/noto/NotoSansKR-Regular.otf",
+    "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+    "C:/Windows/Fonts/malgun.ttf",
+    "C:/Windows/Fonts/gulim.ttc",
+)
+_COMBAT_FONT_PATH: str | None = None
+_COMBAT_FONT_DISCOVERY_DONE = False
+
+
+def resolve_combat_font_path() -> str | None:
+    global _COMBAT_FONT_PATH, _COMBAT_FONT_DISCOVERY_DONE
+    if _COMBAT_FONT_DISCOVERY_DONE:
+        return _COMBAT_FONT_PATH
+    _COMBAT_FONT_DISCOVERY_DONE = True
+    _COMBAT_FONT_PATH = next((font_path for font_path in _COMBAT_FONT_PATHS if Path(font_path).is_file()), None)
+    if _COMBAT_FONT_PATH is None:
+        try:
+            result = subprocess.run(
+                ["fc-match", "-f", "%{file}", "sans:lang=ko"],
+                capture_output=True, text=True, timeout=1, check=False,
+            )
+            candidate = result.stdout.strip()
+            if result.returncode == 0 and candidate and Path(candidate).is_file():
+                _COMBAT_FONT_PATH = candidate
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return _COMBAT_FONT_PATH
+
+
+def combat_image_font(size: int) -> Any:
+    if size not in _COMBAT_FONT_CACHE:
+        font = None
+        if ImageFont is not None:
+            font_path = resolve_combat_font_path()
+            if font_path:
+                try:
+                    font = ImageFont.truetype(font_path, size=size)
+                except OSError:
+                    font = None
+            if font is None:
+                font = ImageFont.load_default()
+        _COMBAT_FONT_CACHE[size] = font
+    return _COMBAT_FONT_CACHE[size]
+
+
+def render_combat_status_png(session: CombatSession) -> bytes | None:
+    """Render a compact raid map. Multiple combatants in one position are laid out in slots."""
+    if (Image is None or ImageDraw is None or ImageFont is None or resolve_combat_font_path() is None
+            or session.mode != "레이드" or session.phase != "combat"):
+        return None
+
+    members = [(i, member) for i, member in enumerate(session.participants) if combat_is_present(member)]
+    if not members:
+        return None
+
+    width, margin = 600, 20
+    inner_width = width - margin * 2
+    current = session.participants[session.turn_index]
+    enemies = [member for _, member in members if member.enemy_id and member.enemy_id != "minion"]
+    principal_enemies = [member for member in enemies if not kitchen.is_enemy(member)]
+    distance_enemies = principal_enemies or enemies
+    main_enemy = next((member for member in distance_enemies if member.enemy_id != "mage"), None)
+    main_enemy = main_enemy or (distance_enemies[0] if distance_enemies else None)
+    enemy_name = main_enemy.character_name if main_enemy else "전장"
+
+    hazards = {event.position for event in session.dream_events if event.kind == "pit" and event.position is not None}
+    hazards.update(event["position"] for event in session.family_events
+                   if event.get("kind") != "mark" and event.get("position") is not None)
+    targeted: set[int] = set()
+    for _, actor in members:
+        if actor.round_attack_target is not None:
+            targeted.add(actor.round_attack_target)
+        if actor.hunt_target is not None:
+            targeted.add(actor.hunt_target)
+    for event in session.family_events:
+        if event.get("kind") == "mark" and isinstance(event.get("target"), int):
+            targeted.add(event["target"])
+    if session.pending_attack is not None:
+        targeted.add(session.pending_attack.target_index)
+        targeted.update(session.pending_attack.remaining_targets)
+    targeted = {i for i in targeted if 0 <= i < len(session.participants) and combat_is_present(session.participants[i])}
+
+    all_positions = [member.position for _, member in members] + list(hazards)
+    min_position, max_position = min(all_positions), max(all_positions)
+    padding = 1 if max_position - min_position <= 9 else 0
+    positions = list(range(min_position - padding, max_position + padding + 1))
+    groups: dict[int, list[tuple[int, CombatParticipant]]] = {position: [] for position in positions}
+    for item in members:
+        groups.setdefault(item[1].position, []).append(item)
+    for group in groups.values():
+        group.sort(key=lambda item: (not bool(item[1].enemy_id), item[0]))
+
+    tile_width = inner_width / len(positions)
+    columns = 2 if tile_width >= 46 else 1
+    marker_diameter = min(42, max(14, int(tile_width / columns) - 7))
+    row_height = marker_diameter + 22
+    max_rows = max(1, max((math.ceil(len(group) / columns) for group in groups.values()), default=1))
+    map_top, map_header = 128, 30
+    map_height = max(170, map_header + max_rows * row_height + 10)
+
+    def state_names(member: CombatParticipant) -> list[str]:
+        labels: list[str] = []
+        if member.unconscious:
+            labels.append("기절")
+        if member.major_wound:
+            labels.append("중상")
+        elif member.temporarily_treated:
+            labels.append("임시처치")
+        if member.paralyzed:
+            labels.append(f"마비 {member.paralysis_stacks}")
+        if combat_is_shocked(session, member):
+            labels.append("충격")
+        if any("지속" in effect.spec.kinds for effect in active_combat_statuses(session, member)):
+            labels.append("지속")
+        if member.cover_active and combat_is_active(member):
+            labels.append("엄폐")
+        if member.silenced:
+            labels.append("침묵")
+        if member.madness or member.permanently_insane:
+            labels.append("광기")
+        if member.dream_asleep:
+            labels.append("수면")
+        if member.dream_blind:
+            labels.append("시야 차단")
+        if member.dream_betrayal:
+            labels.append("동료 공격")
+        if member.domination_source is not None:
+            labels.append("지배")
+        return labels
+
+    status_entries = [f"{member.character_name} · {' / '.join(state_names(member))}"
+                      for _, member in members if state_names(member)]
+    current_name = current.character_name
+    extra_note = ""
+    for actor in (member for _, member in members):
+        if actor.round_attack_target is not None and actor.round_attack_target in targeted:
+            target = session.participants[actor.round_attack_target]
+            extra_note = f"예고 표적 · {target.character_name}"
+            break
+    if not extra_note:
+        marked_event = next((event for event in session.family_events if event.get("kind") == "mark"), None)
+        if marked_event is not None and marked_event.get("target") in targeted:
+            extra_note = f"예고 표적 · {session.participants[marked_event['target']].character_name}"
+    if not extra_note and hazards:
+        extra_note = "붉은 칸 · 예고된 범위 공격"
+
+    status_font = combat_image_font(11)
+    status_rows: list[str] = []
+    if status_entries:
+        line = ""
+        scratch = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+        for entry in status_entries:
+            candidate = f"{line}    {entry}" if line else entry
+            if line and scratch.textbbox((0, 0), candidate, font=status_font)[2] > inner_width:
+                status_rows.append(line)
+                line = entry
+            else:
+                line = candidate
+        if line:
+            status_rows.append(line)
+    status_rows = status_rows[:3]
+    if len(status_entries) > 3 and len(status_rows) == 3:
+        status_rows[-1] = status_rows[-1][:max(0, len(status_rows[-1]) - 5)] + " …"
+
+    footer_height = 35 + len(status_rows) * 19 + (22 if extra_note else 0)
+    height = map_top + map_height + footer_height + 20
+    image = Image.new("RGBA", (width, height), "#0f1d19")
+    draw = ImageDraw.Draw(image, "RGBA")
+    font_title = combat_image_font(17)
+    font_small = combat_image_font(10)
+    font_body = combat_image_font(12)
+    draw.rounded_rectangle((0, 0, width - 1, height - 1), radius=18, fill="#10231f", outline="#315147", width=2)
+    draw.text((margin, 15), f"레이드 · {enemy_name}", font=font_title, fill="#f0f4ee")
+    draw.text((width - margin, 17), f"{session.round_number}라운드", font=font_body, fill="#f0bd65", anchor="ra")
+    draw.text((margin, 43), "현재 차례", font=font_small, fill="#a8b9b0")
+    draw.text((margin + 57, 42), current_name, font=font_body, fill="#79d6a1")
+
+    boss_box = (margin, 66, width - margin, 116)
+    draw.rounded_rectangle(boss_box, radius=11, fill="#332723")
+    draw.text((margin + 12, 78), main_enemy.character_name if main_enemy else "전투 중", font=font_body, fill="#fff4eb")
+    detail_parts = []
+    if main_enemy and main_enemy.armor:
+        detail_parts.append(f"장갑 {main_enemy.armor}")
+    if main_enemy and main_enemy.enemy_id == "mage":
+        detail_parts.append(f"마력장벽 {main_enemy.mana_barrier}")
+    if main_enemy and main_enemy.enemy_id == "dummy":
+        detail_parts.append(f"누적 피해 {main_enemy.damage_received}")
+    draw.text((margin + 12, 97), " · ".join(detail_parts) or ("상대 위치" if main_enemy else "적 없음"),
+              font=font_small, fill="#d3b6a5")
+    if main_enemy and main_enemy.max_hp > 0:
+        bx, by, bw, bh = margin + 300, 82, width - margin - (margin + 312), 20
+        draw.rounded_rectangle((bx, by, bx + bw, by + bh), radius=6, fill="#4a3c36")
+        ratio = min(1.0, max(0.0, main_enemy.hp / main_enemy.max_hp))
+        if ratio > 0:
+            draw.rounded_rectangle((bx, by, bx + max(8, int(bw * ratio)), by + bh), radius=6, fill="#cf675d")
+        draw.text((bx + bw / 2, by + bh / 2), f"{main_enemy.hp} / {main_enemy.max_hp}",
+                  font=font_small, fill="#ffffff", anchor="mm", stroke_width=1, stroke_fill="#14201b")
+
+    map_left, map_right = margin, width - margin
+    draw.rounded_rectangle((map_left, map_top, map_right, map_top + map_height), radius=10,
+                           fill="#172822", outline="#315147", width=1)
+    main_enemy_positions = [enemy.position for enemy in distance_enemies]
+    band_colors = {"먼": "#192e29", "보통": "#1d382d", "근": "#24402f"}
+    for slot, position in enumerate(positions):
+        x0 = map_left + slot * tile_width
+        x1 = map_left + (slot + 1) * tile_width
+        if main_enemy_positions:
+            gap = min(abs(position - enemy_position) for enemy_position in main_enemy_positions)
+            band = "근" if gap <= 1 else "보통" if gap == 2 else "먼"
+        else:
+            band = "보통"
+        draw.rectangle((int(x0), map_top + 1, int(x1), map_top + map_height - 1), fill=band_colors[band])
+        band_label = {"먼": "먼거리", "보통": "보통", "근": "근거리"}[band]
+        if tile_width < 64:
+            band_label = {"먼": "먼", "보통": "보", "근": "근"}[band]
+        draw.text(((x0 + x1) / 2, map_top + 15), band_label, font=font_small, fill="#a8b9b0", anchor="mm")
+        if slot:
+            draw.line((int(x0), map_top + 1, int(x0), map_top + map_height - 1), fill="#91a99d55", width=1)
+        if position in hazards:
+            draw.rounded_rectangle((int(x0) + 2, map_top + map_header, int(x1) - 2, map_top + map_height - 4),
+                                   radius=7, fill=(183, 54, 51, 105), outline=(238, 103, 95, 185), width=2)
+
+        group = groups.get(position, [])
+        slot_width = tile_width / columns
+        for group_index, (participant_index, member) in enumerate(group):
+            col, row = group_index % columns, group_index // columns
+            center_x = x0 + slot_width * (col + 0.5)
+            y = map_top + map_header + 5 + row * row_height
+            center_y = y + marker_diameter / 2
+            box = (int(center_x - marker_diameter / 2), int(y),
+                   int(center_x + marker_diameter / 2), int(y + marker_diameter))
+            if member.enemy_id:
+                fill = "#79463e" if member.enemy_id != "minion" else "#8b6336"
+            else:
+                palette = ("#4c536f", "#42655d", "#765a48", "#69517a", "#526b80", "#725c68", "#55734d", "#79694a")
+                player_order = sum(not previous.enemy_id for _, previous in members[:participant_index])
+                fill = palette[player_order % len(palette)]
+            outline = "#79d6a1" if member is current else "#a8b9b0"
+            draw.ellipse(box, fill=fill, outline=outline, width=3 if member is current else 1)
+            label = member.character_name
+            base_size = 12 if marker_diameter >= 34 else 9
+            chosen_font = combat_image_font(7)
+            if hasattr(ImageFont, "truetype"):
+                for test_size in range(base_size, 6, -1):
+                    candidate_font = combat_image_font(test_size)
+                    text_box = draw.textbbox((0, 0), label, font=candidate_font)
+                    if text_box[2] - text_box[0] <= marker_diameter - 4:
+                        chosen_font = candidate_font
+                        break
+            draw.text((center_x, center_y), label, font=chosen_font, fill="#ffffff", anchor="mm",
+                      stroke_width=1, stroke_fill="#18211d")
+
+            if participant_index in targeted:
+                # The crosshair is outline-only; it overlays the marker without moving the name.
+                target_x, target_y = center_x + marker_diameter / 2 - 4, y - 5
+                radius = max(5, min(7, marker_diameter / 5))
+                draw.ellipse((target_x - radius, target_y - radius, target_x + radius, target_y + radius),
+                             outline="#ff6961", width=2)
+                draw.line((target_x - radius - 4, target_y, target_x + radius + 4, target_y), fill="#ff6961", width=1)
+                draw.line((target_x, target_y - radius - 4, target_x, target_y + radius + 4), fill="#ff6961", width=1)
+                # Keep the centered name visually on top of the transparent reticle.
+                draw.text((center_x, center_y), label, font=chosen_font, fill="#ffffff", anchor="mm",
+                          stroke_width=1, stroke_fill="#18211d")
+
+            bar_width = min(int(slot_width) - 3, marker_diameter + 14)
+            if member.max_hp > 0 and bar_width >= 16:
+                bar_x0, bar_y0 = int(center_x - bar_width / 2), int(y + marker_diameter + 2)
+                bar_x1, bar_y1 = bar_x0 + bar_width, bar_y0 + 12
+                draw.rounded_rectangle((bar_x0, bar_y0, bar_x1, bar_y1), radius=4, fill="#3a4940")
+                hp_ratio = min(1.0, max(0.0, member.hp / member.max_hp))
+                if hp_ratio > 0:
+                    bar_fill = "#cf675d" if member.enemy_id else "#73bf8e"
+                    draw.rounded_rectangle((bar_x0, bar_y0, bar_x0 + max(6, int(bar_width * hp_ratio)), bar_y1),
+                                           radius=4, fill=bar_fill)
+                draw.text(((bar_x0 + bar_x1) / 2, (bar_y0 + bar_y1) / 2),
+                          f"{member.hp}/{member.max_hp}", font=combat_image_font(8 if bar_width >= 27 else 7), fill="#ffffff",
+                          anchor="mm", stroke_width=1, stroke_fill="#14201b")
+
+    footer_y = map_top + map_height + 12
+    if status_rows:
+        draw.text((margin, footer_y), "상태", font=font_small, fill="#a8b9b0")
+        footer_y += 17
+        for row_text in status_rows:
+            draw.text((margin, footer_y), row_text, font=font_small, fill="#e3e9e4")
+            footer_y += 18
+    legend_y = height - 18
+    if extra_note:
+        draw.text((margin, legend_y - 21), extra_note, font=font_small, fill="#ffb7a8", anchor="lm")
+    # Reticle for a single target and red cell fill for an area warning.
+    lx = margin + 7
+    draw.ellipse((lx, legend_y - 7, lx + 12, legend_y + 5), outline="#ff6961", width=2)
+    draw.line((lx - 3, legend_y - 1, lx + 15, legend_y - 1), fill="#ff6961", width=1)
+    draw.line((lx + 6, legend_y - 10, lx + 6, legend_y + 8), fill="#ff6961", width=1)
+    draw.text((lx + 20, legend_y - 1), "개별 표적", font=font_small, fill="#d7e0d9", anchor="lm")
+    ax = margin + 103
+    draw.rounded_rectangle((ax, legend_y - 7, ax + 14, legend_y + 5), radius=3,
+                           fill=(183, 54, 51, 150), outline="#ee766e", width=1)
+    draw.text((ax + 20, legend_y - 1), "범위 공격", font=font_small, fill="#d7e0d9", anchor="lm")
+    draw.ellipse((margin + 215, legend_y - 6, margin + 227, legend_y + 6), outline="#79d6a1", width=2)
+    draw.text((margin + 234, legend_y - 1), "현재 차례", font=font_small, fill="#d7e0d9", anchor="lm")
+    output = io.BytesIO()
+    image.convert("RGB").save(output, format="PNG", optimize=True)
+    return output.getvalue()
+
+
+def combat_status_image_parts(session: CombatSession) -> tuple[discord.Embed | None, discord.File | None]:
+    try:
+        png = render_combat_status_png(session)
+        if png is None:
+            return None, None
+        filename = "raid-status.png"
+        image_file = discord.File(io.BytesIO(png), filename=filename)
+        embed = discord.Embed(colour=discord.Colour.from_rgb(16, 35, 31))
+        embed.set_image(url=f"attachment://{filename}")
+        return embed, image_file
+    except Exception as exc:
+        print(f"Combat status image render failed ({type(exc).__name__}).")
+        return None, None
+
+
 def combat_targets(session: CombatSession, weapon: CombatWeapon | None = None) -> list[int]:
     current = session.participants[session.turn_index]
     betrayal = current.dream_betrayal and not (weapon is not None and weapon.area)
@@ -2053,6 +2385,13 @@ def render_combat_session(session: CombatSession, prompt: str | None = None) -> 
             f"{' · 기권' if member.forfeited else ' · 제물' if member.sacrificed else ' · 기절' if member.unconscious else ' · 손질 완료' if kitchen.is_enemy(member) and member.hp <= 0 else ' · 전투불능' if member.hp <= 0 else ''}")
             for member in roster_members
         )
+        if session.mode == "레이드" and Image is not None and resolve_combat_font_path() is not None:
+            roster = "\n".join(
+                f"{'▶ ' if member is session.participants[session.turn_index] else ''}"
+                f"{member.character_name}(민첩 {member.dexterity})"
+                f"{' · 기절' if member.unconscious else ' · 탈락' if not combat_is_present(member) else ''}"
+                for member in roster_members
+            )
     elif session.mode == "팀전":
         teams = []
         for team in COMBAT_TEAMS:
@@ -2127,7 +2466,9 @@ def render_combat_session(session: CombatSession, prompt: str | None = None) -> 
         sections.append("선공 동률 판정\n" + "\n".join(plain_text(entry) for entry in session.initiative_logs[-2:]))
     sections.append("")
     log_section_index = len(sections) - 1
-    sections.append(render_combat_field(session))
+    sections.append("전장 상황은 아래 레이드 지도에서 확인해 주세요."
+                    if session.mode == "레이드" and Image is not None and resolve_combat_font_path() is not None
+                    else render_combat_field(session))
     if prompt:
         sections.append(prompt)
     briefing = session.briefing or f"{current.character_name}의 턴이에요!"
@@ -2312,7 +2653,7 @@ async def resolve_combat_annihilation(session: CombatSession, caster: CombatPart
     session.phase = "finished"
     session.pending_attack = None
     combat_sessions.pop(session.channel_id, None)
-    await session.message.edit(content=render_combat_winner(session), view=None)
+    await session.message.edit(content=render_combat_winner(session), view=None, embeds=[], attachments=[])
 
 
 async def finish_combat_if_decided(session: CombatSession) -> bool:
@@ -2329,7 +2670,7 @@ async def finish_combat_if_decided(session: CombatSession) -> bool:
         session.pending_attack = None
         combat_sessions.pop(session.channel_id, None)
         if session.message is not None:
-            await session.message.edit(content=render_dream_ending(session), view=None)
+            await session.message.edit(content=render_dream_ending(session), view=None, embeds=[], attachments=[])
         return True
     survivors = [member for member in session.participants if combat_is_active(member)]
     if session.enemy_id == "hunter":
@@ -2349,7 +2690,7 @@ async def finish_combat_if_decided(session: CombatSession) -> bool:
     session.phase = "finished"
     session.pending_attack = None
     if session.message is not None:
-        await session.message.edit(content=render_combat_winner(session), view=None)
+        await session.message.edit(content=render_combat_winner(session), view=None, embeds=[], attachments=[])
     return True
 
 
@@ -2927,13 +3268,18 @@ async def publish_combat_panel(session: CombatSession, view: discord.ui.View | N
     # Use the bot-authenticated message endpoint even for an old slash-command response.
     old_message = previous.channel.get_partial_message(previous.id)
     content = render_combat_session(session)
+    embed, image_file = combat_status_image_parts(session)
+    image_kwargs = {"embed": embed, "file": image_file} if embed and image_file else {}
     try:
         new_message = await previous.channel.send(
-            content, view=view, allowed_mentions=discord.AllowedMentions.none(),
+            content, view=view, allowed_mentions=discord.AllowedMentions.none(), **image_kwargs,
         )
     except (discord.HTTPException, OSError) as exc:
         print(f"Combat panel repost failed ({type(exc).__name__}).")
-        session.message = await old_message.edit(content=content, view=view)
+        embed, image_file = combat_status_image_parts(session)
+        edit_kwargs = ({"embeds": [embed], "attachments": [image_file]} if embed and image_file else
+                       {"embeds": [], "attachments": []} if session.mode == "레이드" and session.phase == "combat" else {})
+        session.message = await old_message.edit(content=content, view=view, **edit_kwargs)
         return
     session.message = new_message
     try:
@@ -2943,7 +3289,7 @@ async def publish_combat_panel(session: CombatSession, view: discord.ui.View | N
     except (discord.HTTPException, OSError) as exc:
         print(f"Old combat panel deletion failed ({type(exc).__name__}).")
         try:
-            await old_message.edit(content="전투창이 아래의 새 메시지로 이동했어요.", view=None)
+            await old_message.edit(content="전투창이 아래의 새 메시지로 이동했어요.", view=None, embeds=[], attachments=[])
         except (discord.HTTPException, OSError):
             pass
 
@@ -2951,7 +3297,10 @@ async def publish_combat_panel(session: CombatSession, view: discord.ui.View | N
 async def show_raid_event(session: CombatSession, text: str) -> None:
     append_combat_log(session, text)
     session.recent_logs = session.recent_logs[-COMBAT_RECENT_LOG_LIMIT:]
-    await session.message.edit(content=render_combat_session(session), view=None)
+    embed, image_file = combat_status_image_parts(session)
+    edit_kwargs = ({"embeds": [embed], "attachments": [image_file]} if embed and image_file else
+                   {"embeds": [], "attachments": []} if session.mode == "레이드" and session.phase == "combat" else {})
+    await session.message.edit(content=render_combat_session(session), view=None, **edit_kwargs)
     await asyncio.sleep(0.7)
 
 
@@ -3812,7 +4161,7 @@ class CombatActionView(discord.ui.View):
             session.phase = "finished"
             session.pending_attack = None
             combat_sessions.pop(session.channel_id, None)
-            await session.message.edit(content=render_combat_winner(session), view=None)
+            await session.message.edit(content=render_combat_winner(session), view=None, embeds=[], attachments=[])
 
 
 class CombatFogRetryView(CombatActionView):

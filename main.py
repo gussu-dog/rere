@@ -2066,7 +2066,7 @@ def render_combat_status_png(session: CombatSession) -> bytes | None:
         return None
 
     raid_mode = session.mode == "레이드"
-    width, margin = (360 if raid_mode else 480), 12
+    width, margin = 480, 12
     current = session.participants[session.turn_index]
     enemies = [member for _, member in members if member.enemy_id and member.enemy_id != "minion"]
     principal_enemies = [member for member in enemies if not kitchen.is_enemy(member)]
@@ -2094,7 +2094,7 @@ def render_combat_status_png(session: CombatSession) -> bytes | None:
 
     all_positions = [member.position for _, member in members] + list(hazards)
     min_position, max_position = min(all_positions), max(all_positions)
-    padding = 1 if max_position - min_position <= 9 else 0
+    padding = 1 if not raid_mode and max_position - min_position <= 9 else 0
     positions = list(range(min_position - padding, max_position + padding + 1))
     groups: dict[int, list[tuple[int, CombatParticipant]]] = {position: [] for position in positions}
     for item in members:
@@ -2106,7 +2106,7 @@ def render_combat_status_png(session: CombatSession) -> bytes | None:
     max_group_size = max(1, max((len(group) for group in groups.values()), default=1))
     if raid_mode:
         inner_width = width - margin * 2
-        tile_width = 260
+        tile_width = 380
         marker_diameter = min(42, max(14, int(tile_width / max_group_size) - 7))
         columns, map_header, map_top = 1, 0, 128
         row_height = max(70, marker_diameter + 17)

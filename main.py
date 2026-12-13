@@ -2155,7 +2155,7 @@ def render_combat_status_png(session: CombatSession) -> bytes | None:
     if not extra_note and hazards:
         extra_note = "붉은 칸 · 예고된 범위 공격"
 
-    status_font = combat_image_font(11)
+    status_font = combat_image_font(13)
     status_rows: list[str] = []
     if status_entries:
         line = ""
@@ -2173,13 +2173,13 @@ def render_combat_status_png(session: CombatSession) -> bytes | None:
     if len(status_entries) > 3 and len(status_rows) == 3:
         status_rows[-1] = status_rows[-1][:max(0, len(status_rows[-1]) - 5)] + " …"
 
-    footer_height = 35 + len(status_rows) * 19 + (22 if extra_note else 0)
+    footer_height = 37 + len(status_rows) * 21 + (24 if extra_note else 0)
     height = map_top + map_height + footer_height + 20
     image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(image, "RGBA")
-    font_title = combat_image_font(18)
-    font_small = combat_image_font(12)
-    font_body = combat_image_font(14)
+    font_title = combat_image_font(20)
+    font_small = combat_image_font(13)
+    font_body = combat_image_font(16)
     draw.text((margin, 15), f"레이드 · {enemy_name}", font=font_title, fill="#f0f4ee")
     draw.text((width - margin, 17), f"{session.round_number}라운드", font=font_body, fill="#f0bd65", anchor="ra")
     draw.text((margin, 43), "현재 차례", font=font_small, fill="#a8b9b0")
@@ -2251,10 +2251,10 @@ def render_combat_status_png(session: CombatSession) -> bytes | None:
             outline = "#79d6a1" if member is current else "#a8b9b0"
             draw.ellipse(box, fill=fill, outline=outline, width=3 if member is current else 1)
             label = member.character_name
-            base_size = 15 if marker_diameter >= 34 else 11
+            base_size = 17 if marker_diameter >= 34 else 12
             chosen_font = combat_image_font(7)
             if hasattr(ImageFont, "truetype"):
-                for test_size in range(base_size, 6, -1):
+                for test_size in range(base_size, 7, -1):
                     candidate_font = combat_image_font(test_size)
                     text_box = draw.textbbox((0, 0), label, font=candidate_font)
                     if text_box[2] - text_box[0] <= marker_diameter - 4:
@@ -2278,7 +2278,7 @@ def render_combat_status_png(session: CombatSession) -> bytes | None:
             bar_width = min(int(slot_width) - 3, marker_diameter + 14)
             if member.max_hp > 0 and bar_width >= 16:
                 bar_x0, bar_y0 = int(center_x - bar_width / 2), int(y + marker_diameter + 2)
-                bar_x1, bar_y1 = bar_x0 + bar_width, bar_y0 + 12
+                bar_x1, bar_y1 = bar_x0 + bar_width, bar_y0 + 15
                 draw.rounded_rectangle((bar_x0, bar_y0, bar_x1, bar_y1), radius=4, fill="#3a4940")
                 hp_ratio = min(1.0, max(0.0, member.hp / member.max_hp))
                 if hp_ratio > 0:
@@ -2286,16 +2286,16 @@ def render_combat_status_png(session: CombatSession) -> bytes | None:
                     draw.rounded_rectangle((bar_x0, bar_y0, bar_x0 + max(6, int(bar_width * hp_ratio)), bar_y1),
                                            radius=4, fill=bar_fill)
                 draw.text(((bar_x0 + bar_x1) / 2, (bar_y0 + bar_y1) / 2),
-                          f"{member.hp}/{member.max_hp}", font=combat_image_font(10 if bar_width >= 27 else 8), fill="#ffffff",
+                          f"{member.hp}/{member.max_hp}", font=combat_image_font(11 if bar_width >= 34 else 9 if bar_width >= 25 else 8), fill="#ffffff",
                           anchor="mm", stroke_width=1, stroke_fill="#14201b")
 
     footer_y = map_top + map_height + 12
     if status_rows:
         draw.text((margin, footer_y), "상태", font=font_small, fill="#a8b9b0")
-        footer_y += 17
+        footer_y += 19
         for row_text in status_rows:
             draw.text((margin, footer_y), row_text, font=font_small, fill="#e3e9e4")
-            footer_y += 18
+            footer_y += 20
     legend_y = height - 18
     if extra_note:
         draw.text((margin, legend_y - 21), extra_note, font=font_small, fill="#ffb7a8", anchor="lm")
@@ -2326,6 +2326,19 @@ def combat_status_image_file(session: CombatSession) -> discord.File | None:
     except Exception as exc:
         print(f"Combat status image render failed ({type(exc).__name__}).")
         return None
+
+
+async def edit_combat_message(
+    session: CombatSession, *, message: discord.Message | None = None, **kwargs
+) -> discord.Message:
+    target = message or session.message
+    if target is None:
+        raise RuntimeError("Combat message is missing")
+    if session.mode == "레이드" and session.phase == "combat" and "attachments" not in kwargs:
+        image_file = combat_status_image_file(session)
+        kwargs["embeds"] = []
+        kwargs["attachments"] = [image_file] if image_file else []
+    return await target.edit(**kwargs)
 
 
 def combat_targets(session: CombatSession, weapon: CombatWeapon | None = None) -> list[int]:
@@ -2651,7 +2664,7 @@ async def resolve_combat_annihilation(session: CombatSession, caster: CombatPart
     session.phase = "finished"
     session.pending_attack = None
     combat_sessions.pop(session.channel_id, None)
-    await session.message.edit(content=render_combat_winner(session), view=None, embeds=[], attachments=[])
+    await edit_combat_message(session, content=render_combat_winner(session), view=None, embeds=[], attachments=[])
 
 
 async def finish_combat_if_decided(session: CombatSession) -> bool:
@@ -2668,7 +2681,7 @@ async def finish_combat_if_decided(session: CombatSession) -> bool:
         session.pending_attack = None
         combat_sessions.pop(session.channel_id, None)
         if session.message is not None:
-            await session.message.edit(content=render_dream_ending(session), view=None, embeds=[], attachments=[])
+            await edit_combat_message(session, content=render_dream_ending(session), view=None, embeds=[], attachments=[])
         return True
     survivors = [member for member in session.participants if combat_is_active(member)]
     if session.enemy_id == "hunter":
@@ -2688,7 +2701,7 @@ async def finish_combat_if_decided(session: CombatSession) -> bool:
     session.phase = "finished"
     session.pending_attack = None
     if session.message is not None:
-        await session.message.edit(content=render_combat_winner(session), view=None, embeds=[], attachments=[])
+        await edit_combat_message(session, content=render_combat_winner(session), view=None, embeds=[], attachments=[])
     return True
 
 
@@ -2888,7 +2901,7 @@ async def process_combat_black_fog(session: CombatSession) -> bool:
         append_combat_log(session, log)
         session.recent_logs = session.recent_logs[-COMBAT_RECENT_LOG_LIMIT:]
         session.briefing = "검은 안개가 덮쳐옵니다… 참가자들의 정신 판정을 진행합니다."
-        await session.message.edit(content=render_combat_session(session), view=None)
+        await edit_combat_message(session, content=render_combat_session(session), view=None)
         await asyncio.sleep(0.7)
         if damage:
             await check_combat_major_wound(session, member, damage)
@@ -2930,7 +2943,7 @@ async def process_chimera_encounter_sanity(session: CombatSession) -> bool:
         session.last_attack = "실험키메라 조우 · 이성 판정"
         session.last_attack_events.append(f"{member.character_name} · 이성 -{loss}" + (f" · {member.madness}" if member.madness else ""))
         session.briefing = "실험키메라를 마주했어요… 전원의 이성 판정을 진행해요."
-        await session.message.edit(content=render_combat_session(session), view=None)
+        await edit_combat_message(session, content=render_combat_session(session), view=None)
         await asyncio.sleep(0.7)
     session.encounter_sanity_done = True
     if await finish_combat_if_decided(session):
@@ -2976,7 +2989,7 @@ async def dream_log(session: CombatSession, text: str) -> None:
     append_combat_log(session, text)
     session.recent_logs = session.recent_logs[-COMBAT_RECENT_LOG_LIMIT:]
     session.briefing = "꿈이 흔들립니다."
-    await session.message.edit(content=render_combat_session(session), view=None)
+    await edit_combat_message(session, content=render_combat_session(session), view=None)
     await asyncio.sleep(0.7)
 
 
@@ -3129,7 +3142,7 @@ async def take_dream_turn(session: CombatSession) -> None:
         index = session.participants.index(target)
         session.pending_attack = PendingCombatAttack(session.turn_index, index, 0, 0, 1, stage="defense")
         session.briefing = f"【비어가는 윤곽】 {target.character_name} · 잃을 자원 {amount} 선택"
-        await session.message.edit(content=render_combat_session(session), view=DreamResourceView(session, amount))
+        await edit_combat_message(session, content=render_combat_session(session), view=DreamResourceView(session, amount))
         return
     elif pattern == "false_awakening":
         await dream_log(session, "【거짓 각성】 익숙한 풍경이 다시 찢어집니다.")
@@ -3298,7 +3311,7 @@ async def show_raid_event(session: CombatSession, text: str) -> None:
     image_file = combat_status_image_file(session)
     edit_kwargs = ({"embeds": [], "attachments": [image_file]} if image_file else
                    {"embeds": [], "attachments": []} if session.mode == "레이드" and session.phase == "combat" else {})
-    await session.message.edit(content=render_combat_session(session), view=None, **edit_kwargs)
+    await edit_combat_message(session, content=render_combat_session(session), view=None, **edit_kwargs)
     await asyncio.sleep(0.7)
 
 
@@ -3618,7 +3631,7 @@ async def check_combat_major_wound(session: CombatSession, member: CombatPartici
         f"{member.character_name}의 중상 건강 판정 {'성공' if succeeded else '실패'}! {status}."
     )
     session.briefing = f"{member.character_name}의 중상 건강 판정 {'성공' if succeeded else '실패'}! {status}."
-    await session.message.edit(content=render_combat_session(session), view=None)
+    await edit_combat_message(session, content=render_combat_session(session), view=None)
     await asyncio.sleep(0.7)
 
 
@@ -3677,7 +3690,7 @@ async def apply_combat_hit_effects(session: CombatSession, attacker: CombatParti
         )
         session.recent_logs = session.recent_logs[-COMBAT_RECENT_LOG_LIMIT:]
         session.last_attack_events.append(outcome)
-        await session.message.edit(content=render_combat_session(session), view=None)
+        await edit_combat_message(session, content=render_combat_session(session), view=None)
         await asyncio.sleep(0.7)
         effects = []
         paralysis_added = False
@@ -3757,7 +3770,7 @@ async def start_combat_madness_turn(session: CombatSession, member: CombatPartic
         session.recent_logs = session.recent_logs[-COMBAT_RECENT_LOG_LIMIT:]
         session.last_attack = f"{member.character_name} · 발작적 행동"
         session.last_attack_events = [f"{damage} 자해 · {health}"]
-        await session.message.edit(content=render_combat_session(session), view=None)
+        await edit_combat_message(session, content=render_combat_session(session), view=None)
         await check_combat_major_wound(session, member, damage)
 
 
@@ -3783,7 +3796,7 @@ async def prepare_combat_status_turn(session: CombatSession) -> bool:
                 f"【지속 · {damage} 데미지!】 {member.character_name} · {health_text}"
             )
             session.recent_logs = session.recent_logs[-COMBAT_RECENT_LOG_LIMIT:]
-            await session.message.edit(content=render_combat_session(session), view=None)
+            await edit_combat_message(session, content=render_combat_session(session), view=None)
             await asyncio.sleep(0.7)
             await check_combat_major_wound(session, member, damage)
             if not combat_is_active(member):
@@ -3823,7 +3836,7 @@ async def apply_combat_fumble_damage(session: CombatSession, member: CombatParti
     )
     session.recent_logs = session.recent_logs[-COMBAT_RECENT_LOG_LIMIT:]
     session.briefing = f"{member.character_name}의 대실패로 본인에게 {damage} 데미지가 적용됐어요."
-    await session.message.edit(content=render_combat_session(session), view=None)
+    await edit_combat_message(session, content=render_combat_session(session), view=None)
     await asyncio.sleep(0.7)
     await check_combat_major_wound(session, member, damage)
 
@@ -4159,7 +4172,7 @@ class CombatActionView(discord.ui.View):
             session.phase = "finished"
             session.pending_attack = None
             combat_sessions.pop(session.channel_id, None)
-            await session.message.edit(content=render_combat_winner(session), view=None, embeds=[], attachments=[])
+            await edit_combat_message(session, content=render_combat_winner(session), view=None, embeds=[], attachments=[])
 
 
 class CombatFogRetryView(CombatActionView):
@@ -4460,7 +4473,7 @@ class CombatView(CombatActionView):
             append_combat_log(session, f"【무기회수 · 구속 해제】 {current.character_name} → {', '.join(names)} · 충격·지속 효과 해제")
             session.recent_logs = session.recent_logs[-COMBAT_RECENT_LOG_LIMIT:]
             session.briefing = f"구속을 해제했어요. 아직 {current.character_name}의 턴이에요!"
-            await session.message.edit(content=render_combat_session(session), view=CombatView(session))
+            await edit_combat_message(session, content=render_combat_session(session), view=CombatView(session))
 
     async def allow_normal_action(self, interaction: discord.Interaction) -> bool:
         member = self.session.participants[self.session.turn_index]
@@ -4488,7 +4501,7 @@ class CombatView(CombatActionView):
                     await repost_combat_turn(session)
                     return
                 session.briefing = f"상태 해제 판정이 끝났어요. {member.character_name}의 턴이에요!"
-            await session.message.edit(content=render_combat_session(session), view=CombatView(session))
+            await edit_combat_message(session, content=render_combat_session(session), view=CombatView(session))
 
     async def escape_status(self, interaction: discord.Interaction, index: int) -> None:
         session = self.session
@@ -4509,7 +4522,7 @@ class CombatView(CombatActionView):
             await interaction.response.defer()
             succeeded = await attempt_combat_status_escape(session, member, effect)
             if succeeded is None:
-                await session.message.edit(content=render_combat_session(session), view=CombatView(session))
+                await edit_combat_message(session, content=render_combat_session(session), view=CombatView(session))
                 return
             await self.complete_attack_turn(f"{member.character_name}의 탈출 {'성공' if succeeded else '실패'}! 탈출 시도로 턴을 마쳤어요.")
 
@@ -4557,7 +4570,7 @@ class CombatView(CombatActionView):
                 f"{current.character_name}의 엄폐 {outcome}! 이번 턴은 이동 없이 공격할 수 있어요. "
                 f"아직 {current.character_name}의 턴이에요!"
             )
-            await session.message.edit(content=render_combat_session(session), view=CombatView(session))
+            await edit_combat_message(session, content=render_combat_session(session), view=CombatView(session))
 
     async def close_distance(self, interaction: discord.Interaction) -> None:
         await self.move_distance(interaction, -1)
@@ -4620,7 +4633,8 @@ class CombatView(CombatActionView):
             image_file = combat_status_image_file(session)
             image_kwargs = ({"embeds": [], "attachments": [image_file]} if image_file else
                             {"embeds": [], "attachments": []} if session.mode == "레이드" and session.phase == "combat" else {})
-            await interaction.message.edit(content=render_combat_session(session), view=None, **image_kwargs)
+            await edit_combat_message(session, message=interaction.message,
+                                      content=render_combat_session(session), view=None, **image_kwargs)
             await asyncio.sleep(0.7)
             movement = f"{target.character_name} 쪽으로 거리를 좁혔어요" if direction < 0 else f"{target.character_name}에게서 거리를 넓혔어요"
             if current.madness == "도주":
@@ -4633,7 +4647,8 @@ class CombatView(CombatActionView):
                     f"{with_particle(current.character_name, '가', '이')} {movement}! 아직 {current.character_name}의 턴이에요!"
                 )
             if succeeded:
-                await interaction.message.edit(content=render_combat_session(session), view=CombatView(session))
+                await edit_combat_message(session, message=interaction.message,
+                                          content=render_combat_session(session), view=CombatView(session))
 
     async def first_aid(self, interaction: discord.Interaction, target_index: int | None = None) -> None:
         session = self.session
@@ -4700,7 +4715,8 @@ class CombatView(CombatActionView):
                 log += "\n【회복 없음】"
             append_combat_log(session, log)
             session.recent_logs = session.recent_logs[-COMBAT_RECENT_LOG_LIMIT:]
-            await interaction.message.edit(content=render_combat_session(session), view=None)
+            await edit_combat_message(session, message=interaction.message,
+                                      content=render_combat_session(session), view=None)
             await asyncio.sleep(0.7)
             await self.complete_attack_turn(f"{current.character_name}의 응급처치 {'성공' if success else '실패'}!")
 
@@ -4801,7 +4817,7 @@ class CombatView(CombatActionView):
         try:
             skill_value = await combat_skill_value(current, skill_name)
             if skill_value is None:
-                await session.message.edit(content=render_combat_session(session), view=CombatView(session))
+                await edit_combat_message(session, content=render_combat_session(session), view=CombatView(session))
                 await interaction.followup.send(
                     f"무기 `{weapon.name}`의 참조 기능치 `{weapon.skill_reference}`를 시트에서 찾지 못했어요. 기능치 표기와 기능치 값을 확인해 주세요.",
                     ephemeral=True,
@@ -4815,7 +4831,7 @@ class CombatView(CombatActionView):
             targets = combat_targets(session, weapon)
             if not targets:
                 await interaction.followup.send("이 무기로 공격할 수 있는 상대가 없어요. 근접전은 근거리에서만 가능해요.", ephemeral=True)
-                await session.message.edit(content=render_combat_session(session), view=CombatView(session))
+                await edit_combat_message(session, content=render_combat_session(session), view=CombatView(session))
                 return
             random_target = target_index == -1
             if random_target:
@@ -4823,7 +4839,7 @@ class CombatView(CombatActionView):
             if current.madness == "폭력성":
                 target_index = targets[0]
             if target_index is None and len(targets) > 1:
-                await session.message.edit(
+                await edit_combat_message(session,
                     content=render_combat_session(session, "공격 대상 선택"),
                     view=CombatTargetView(session, weapon_index, shot_count, targets),
                 )
@@ -4857,13 +4873,13 @@ class CombatView(CombatActionView):
             await self.process_pending_attack(interaction)
         except SheetError as exc:
             session.briefing = "시트 값을 읽지 못했어요. 무기를 다시 선택해 시도해 주세요."
-            await session.message.edit(content=render_combat_session(session), view=CombatView(session))
+            await edit_combat_message(session, content=render_combat_session(session), view=CombatView(session))
             await interaction.followup.send(str(exc), ephemeral=True)
         except Exception as exc:
             print(f"Combat weapon action failed ({type(exc).__name__}).")
             if session.pending_attack is None:
                 session.briefing = "시트 연결을 확인한 뒤 무기를 다시 선택해 주세요."
-                await session.message.edit(content=render_combat_session(session), view=CombatView(session))
+                await edit_combat_message(session, content=render_combat_session(session), view=CombatView(session))
             await interaction.followup.send("굴림을 처리하지 못했어요. 잠시 후 다시 시도해 주세요.", ephemeral=True)
 
     async def repeat_missing_compulsion(self, interaction: discord.Interaction) -> None:
@@ -4899,7 +4915,7 @@ class CombatView(CombatActionView):
             if caster.madness == "폭력성" and not doom and not weapon.area:
                 target_index = targets[0]
             if target_index is None and len(targets) > 1:
-                await session.message.edit(content=render_combat_session(session, "주문 대상 선택"),
+                await edit_combat_message(session, content=render_combat_session(session, "주문 대상 선택"),
                                            view=CombatTargetView(session, weapon_index, 1, targets))
                 return
             if target_index == -1:
@@ -4949,7 +4965,7 @@ class CombatView(CombatActionView):
             session.pending_attack = attack
             if hp_cost or costs.get("마력", 0):
                 session.briefing = spell_funding_prompt(session)
-                await session.message.edit(content=render_combat_session(session), view=CombatSpellCostView(session))
+                await edit_combat_message(session, content=render_combat_session(session), view=CombatSpellCostView(session))
                 return
             await self.cast_spell()
         except SheetError as exc:
@@ -4971,7 +4987,7 @@ class CombatView(CombatActionView):
         weapon = caster.weapons[attack.weapon_index]
         if not combat_is_active(caster) or not combat_is_active(target):
             session.pending_attack = None
-            await session.message.edit(content=render_combat_session(session), view=CombatView(session))
+            await edit_combat_message(session, content=render_combat_session(session), view=CombatView(session))
             return
         costs = attack.spell_costs
         magic_cost = costs.get("마력", 0)
@@ -4981,13 +4997,13 @@ class CombatView(CombatActionView):
             donor = session.participants[index]
             if index not in spell_mana_sources(session) or amount < 1 or amount > (donor.magic_points or 0):
                 session.briefing = "제공받을 마력을 다시 확인해 주세요. 아직 자원을 소모하지 않았어요."
-                await session.message.edit(content=render_combat_session(session), view=CombatSpellCostView(session))
+                await edit_combat_message(session, content=render_combat_session(session), view=CombatSpellCostView(session))
                 return
         corpse = session.participants[attack.spell_sacrifice] if attack.spell_sacrifice is not None else None
         if corpse is not None and attack.spell_sacrifice not in spell_mana_sources(session, corpses=True):
             attack.spell_sacrifice = None
             session.briefing = "제물로 사용할 수 없는 대상이에요. 다시 선택해 주세요."
-            await session.message.edit(content=render_combat_session(session), view=CombatSpellCostView(session))
+            await edit_combat_message(session, content=render_combat_session(session), view=CombatSpellCostView(session))
             return
         gifts = sum(attack.spell_donations.values())
         pool = (caster.magic_points or 0) + ((corpse.magic_points or 0) if corpse is not None else 0)
@@ -4995,13 +5011,13 @@ class CombatView(CombatActionView):
         hp_cost = max(0, magic_cost - gifts - magic_used)
         if hp_cost > caster.hp or costs.get("정신", 0) > (caster.spirit or 0):
             session.briefing = "주문 대가가 부족해요. 마력을 요청하거나 제물을 선택해 주세요."
-            await session.message.edit(content=render_combat_session(session), view=CombatSpellCostView(session))
+            await edit_combat_message(session, content=render_combat_session(session), view=CombatSpellCostView(session))
             return
         for resource, formula in attack.spell_deferred_costs.items():
             costs[resource] = roll_damage_formula(formula)[0]
         if costs.get("정신", 0) > (caster.spirit or 0):
             session.briefing = "주문 대가로 사용할 정신이 부족해 시전하지 못했어요."
-            await session.message.edit(content=render_combat_session(session), view=CombatSpellCostView(session))
+            await edit_combat_message(session, content=render_combat_session(session), view=CombatSpellCostView(session))
             return
         attack.spell_deferred_costs.clear()
         attack.spell_paid = True
@@ -5064,7 +5080,7 @@ class CombatView(CombatActionView):
         session.recent_logs = session.recent_logs[-COMBAT_RECENT_LOG_LIMIT:]
         attack.stage = "defense"
         session.briefing = f"{target.character_name}의 정신 대항 차례예요!"
-        await session.message.edit(content=render_combat_session(session), view=CombatSpellDefenseView(session))
+        await edit_combat_message(session, content=render_combat_session(session), view=CombatSpellDefenseView(session))
         if target is caster:
             if attack.hits:
                 if weapon.damage.strip() == "지배":
@@ -5115,7 +5131,7 @@ class CombatView(CombatActionView):
             )
             append_combat_log(session, line)
             session.recent_logs = session.recent_logs[-COMBAT_RECENT_LOG_LIMIT:]
-            await session.message.edit(content=render_combat_session(session), view=None)
+            await edit_combat_message(session, content=render_combat_session(session), view=None)
             await asyncio.sleep(0.7)
             if result not in {"실패", "대실패"}:
                 attack.hits.append((roll, result, shot_number))
@@ -5153,7 +5169,7 @@ class CombatView(CombatActionView):
                     )
                 append_combat_log(session, malfunction_log)
                 session.recent_logs = session.recent_logs[-COMBAT_RECENT_LOG_LIMIT:]
-                await session.message.edit(content=render_combat_session(session), view=None)
+                await edit_combat_message(session, content=render_combat_session(session), view=None)
                 await asyncio.sleep(0.7)
                 if not luck_succeeded:
                     await check_combat_major_wound(session, current, self_damage)
@@ -5179,7 +5195,7 @@ class CombatView(CombatActionView):
             )
             can_counter = is_melee_weapon(weapon) and combat_is_active(current) and not maintaining_combat_shock(session, target)
             response_choices = ("반격 또는 회피" if attack.hits else "반격 또는 그대로 넘기기") if can_counter else "회피" if attack.hits else "그대로 넘기기"
-            await session.message.edit(
+            await edit_combat_message(session,
                 content=render_combat_session(session, f"{target.character_name}: {response_choices} 선택"),
                 view=CombatDefenseView(session),
             )
@@ -5236,7 +5252,7 @@ class CombatView(CombatActionView):
                 f"({health_text})"
             )
             session.recent_logs = session.recent_logs[-COMBAT_RECENT_LOG_LIMIT:]
-            await session.message.edit(content=render_combat_session(session), view=None)
+            await edit_combat_message(session, content=render_combat_session(session), view=None)
             await asyncio.sleep(0.7)
             if not barrier_protected:
                 await apply_combat_hit_effects(session, attacker, target, weapon)
@@ -5453,7 +5469,7 @@ class CombatShotCountView(CombatActionView):
                 )
                 session.recent_logs = session.recent_logs[-COMBAT_RECENT_LOG_LIMIT:]
                 session.briefing = f"마력으로 탄환 {charge}발을 충전했어요. 아직 {current.character_name}의 턴이에요!"
-                await session.message.edit(content=render_combat_session(session), view=CombatShotCountView(session, self.weapon_index))
+                await edit_combat_message(session, content=render_combat_session(session), view=CombatShotCountView(session, self.weapon_index))
                 return
             if weapon.reload_count >= 3:
                 await interaction.followup.send("이 무기는 이번 전투에서 재장전 3회를 모두 사용했어요.", ephemeral=True)
@@ -5596,7 +5612,7 @@ class CombatManaAmountModal(discord.ui.Modal, title="제공할 마력"):
             attack.spell_request_serial += 1
             session.briefing = spell_funding_prompt(session)
             await interaction.response.defer()
-            await session.message.edit(content=render_combat_session(session), view=CombatSpellCostView(session))
+            await edit_combat_message(session, content=render_combat_session(session), view=CombatSpellCostView(session))
 
 
 class CombatManaOfferView(CombatActionView):
@@ -5714,7 +5730,7 @@ async def begin_health_spell_target(session: CombatSession) -> None:
     target = session.participants[attack.target_index]
     attack.stage = "defense"
     session.briefing = f"{target.character_name}의 건강 판정 차례예요!"
-    await session.message.edit(content=render_combat_session(session), view=CombatSpellDefenseView(session))
+    await edit_combat_message(session, content=render_combat_session(session), view=CombatSpellDefenseView(session))
     if target.enemy_id:
         await CombatSpellDefenseView(session).resolve_spell()
 
@@ -5733,7 +5749,7 @@ async def continue_combat_area_spell(session: CombatSession, previous: PendingCo
         await begin_health_spell_target(session)
         return True
     session.briefing = f"전체 주문 · {defender.character_name}의 정신 대항 차례예요!"
-    await session.message.edit(content=render_combat_session(session), view=CombatSpellDefenseView(session))
+    await edit_combat_message(session, content=render_combat_session(session), view=CombatSpellDefenseView(session))
     if defender.enemy_id:
         await CombatSpellDefenseView(session).resolve_spell()
     return True
@@ -5777,7 +5793,7 @@ class CombatSpellDefenseView(CombatActionView):
                           f"{combat_roll_text(defender, roll, rolls, modifier, session=session)} / {attack.spell_defense_value} 【{result}】\n"
                           + ("【주문 불발】 시전 판정 실패" if attack_rank == 0 else "【주문 방어 성공】" if blocked else "【주문 명중】"))
         session.recent_logs = session.recent_logs[-COMBAT_RECENT_LOG_LIMIT:]
-        await session.message.edit(content=render_combat_session(session), view=None)
+        await edit_combat_message(session, content=render_combat_session(session), view=None)
         await asyncio.sleep(0.7)
         if not blocked:
             weapon = session.participants[attack.attacker_index].weapons[attack.weapon_index]
@@ -5920,14 +5936,14 @@ class CombatDefenseView(CombatActionView):
                 registry._skill_cache.pop(f"{resolved[0]}|{resolved[1]}", None)
             print(f"Combat defense read failed ({type(exc).__name__}).")
             session.briefing = f"{defender.character_name}의 {action} 값을 읽지 못했어요. 같은 버튼을 눌러 다시 시도해 주세요."
-            await session.message.edit(content=render_combat_session(session), view=CombatDefenseView(session))
+            await edit_combat_message(session, content=render_combat_session(session), view=CombatDefenseView(session))
             if interaction is not None:
                 await interaction.followup.send("판정과 피해를 진행하지 않았어요. 시트 연결과 값을 확인한 뒤 다시 눌러 주세요.", ephemeral=True)
             return
 
         if counter_weapon is not None and (not compulsion_allows(defender, counter_weapon) or defender.dream_forbidden == (counter_weapon.name, counter_weapon.skill_reference)):
             session.briefing = "광기·잊힌 동작으로 사용할 수 없는 반격 무기예요."
-            await session.message.edit(content=render_combat_session(session), view=CombatDefenseView(session))
+            await edit_combat_message(session, content=render_combat_session(session), view=CombatDefenseView(session))
             return
         if counter_weapon is not None:
             lock_compulsive_weapon(defender, counter_weapon)
@@ -5946,7 +5962,7 @@ class CombatDefenseView(CombatActionView):
             + (f" · {counter_weapon.name}" if counter_weapon is not None else "")
         )
         session.recent_logs = session.recent_logs[-COMBAT_RECENT_LOG_LIMIT:]
-        await session.message.edit(content=render_combat_session(session), view=None)
+        await edit_combat_message(session, content=render_combat_session(session), view=None)
         await asyncio.sleep(0.7)
 
         if action == "반격" and result == "대실패" and counter_weapon is not None and counter_weapon.malfunction is None:
@@ -5970,7 +5986,7 @@ class CombatDefenseView(CombatActionView):
             append_combat_log(session, detail + "\n" + outcome)
             session.recent_logs = session.recent_logs[-COMBAT_RECENT_LOG_LIMIT:]
             session.last_attack_events.append(outcome)
-            await session.message.edit(content=render_combat_session(session), view=None)
+            await edit_combat_message(session, content=render_combat_session(session), view=None)
             await CombatView(session).apply_incoming_hits()
             await CombatView(session).complete_attack_turn("반격 무기가 고장났어요.")
             return
@@ -6002,7 +6018,7 @@ class CombatDefenseView(CombatActionView):
             )
             session.recent_logs = session.recent_logs[-COMBAT_RECENT_LOG_LIMIT:]
             session.briefing = f"{defender.character_name}의 반격이 성공했어요. 피해를 적용하고 있어요."
-            await session.message.edit(content=render_combat_session(session), view=None)
+            await edit_combat_message(session, content=render_combat_session(session), view=None)
             await asyncio.sleep(0.7)
             if not barrier_protected:
                 await apply_combat_hit_effects(session, defender, attacker, counter_weapon)
@@ -6253,7 +6269,7 @@ async def present_family_spell(session: CombatSession) -> None:
     member = session.participants[attack.target_index]
     label = "건강 판정" if attack.family_spell == "poison" else "정신 대항"
     session.briefing = f"{member.character_name} · {FAMILY_SPELLS[attack.family_spell]} · {label}"
-    await session.message.edit(content=render_combat_session(session), view=FamilySpellView(session))
+    await edit_combat_message(session, content=render_combat_session(session), view=FamilySpellView(session))
     if member.enemy_id:
         await resolve_family_spell(session)
 
@@ -6436,7 +6452,7 @@ async def join_combat(interaction: discord.Interaction, character: str, *, expec
         ))
         if session.message is not None:
             try:
-                await session.message.edit(content=render_combat_session(session), view=CombatLobbyView(session))
+                await edit_combat_message(session, content=render_combat_session(session), view=CombatLobbyView(session))
             except (discord.HTTPException, OSError) as exc:
                 print(f"Combat lobby roster refresh failed after join ({type(exc).__name__}).")
     try:

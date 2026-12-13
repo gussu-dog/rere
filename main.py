@@ -2250,18 +2250,34 @@ def render_combat_status_png(session: CombatSession) -> bytes | None:
                 fill = palette[player_order % len(palette)]
             outline = "#79d6a1" if member is current else "#a8b9b0"
             draw.ellipse(box, fill=fill, outline=outline, width=3 if member is current else 1)
-            label = member.character_name
+            label_words = member.character_name.split() or [member.character_name]
             base_size = 17 if marker_diameter >= 34 else 12
             chosen_font = combat_image_font(7)
-            if hasattr(ImageFont, "truetype"):
-                for test_size in range(base_size, 7, -1):
-                    candidate_font = combat_image_font(test_size)
-                    text_box = draw.textbbox((0, 0), label, font=candidate_font)
-                    if text_box[2] - text_box[0] <= marker_diameter - 4:
-                        chosen_font = candidate_font
-                        break
-            draw.text((center_x, center_y), label, font=chosen_font, fill="#ffffff", anchor="mm",
-                      stroke_width=1, stroke_fill="#18211d")
+            label = " ".join(label_words)
+            for test_size in range(base_size, 6, -1):
+                candidate_font = combat_image_font(test_size)
+                lines: list[str] = []
+                line = ""
+                for word in label_words:
+                    candidate = f"{line} {word}" if line else word
+                    text_box = draw.textbbox((0, 0), candidate, font=candidate_font)
+                    if line and text_box[2] - text_box[0] > marker_diameter - 4:
+                        lines.append(line)
+                        line = word
+                    else:
+                        line = candidate
+                if line:
+                    lines.append(line)
+                candidate_label = "\n".join(lines)
+                text_box = draw.multiline_textbbox((0, 0), candidate_label, font=candidate_font,
+                                                   spacing=0, align="center", stroke_width=1)
+                label = candidate_label
+                chosen_font = candidate_font
+                if (text_box[2] - text_box[0] <= marker_diameter - 4
+                        and text_box[3] - text_box[1] <= marker_diameter - 4):
+                    break
+            draw.multiline_text((center_x, center_y), label, font=chosen_font, fill="#ffffff", anchor="mm",
+                                align="center", spacing=0, stroke_width=1, stroke_fill="#18211d")
 
             if participant_index in targeted:
                 # The crosshair is outline-only; it overlays the marker without moving the name.
@@ -2272,8 +2288,8 @@ def render_combat_status_png(session: CombatSession) -> bytes | None:
                 draw.line((target_x - radius - 4, target_y, target_x + radius + 4, target_y), fill="#ff6961", width=1)
                 draw.line((target_x, target_y - radius - 4, target_x, target_y + radius + 4), fill="#ff6961", width=1)
                 # Keep the centered name visually on top of the transparent reticle.
-                draw.text((center_x, center_y), label, font=chosen_font, fill="#ffffff", anchor="mm",
-                          stroke_width=1, stroke_fill="#18211d")
+                draw.multiline_text((center_x, center_y), label, font=chosen_font, fill="#ffffff", anchor="mm",
+                                    align="center", spacing=0, stroke_width=1, stroke_fill="#18211d")
 
             bar_width = min(int(slot_width) - 3, marker_diameter + 14)
             if member.max_hp > 0 and bar_width >= 16:

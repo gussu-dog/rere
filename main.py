@@ -2066,7 +2066,7 @@ def render_combat_status_png(session: CombatSession) -> bytes | None:
         return None
 
     raid_mode = session.mode == "레이드"
-    width, margin = 480, 12
+    width, margin = (360 if raid_mode else 480), 12
     current = session.participants[session.turn_index]
     enemies = [member for _, member in members if member.enemy_id and member.enemy_id != "minion"]
     principal_enemies = [member for member in enemies if not kitchen.is_enemy(member)]
@@ -2105,12 +2105,11 @@ def render_combat_status_png(session: CombatSession) -> bytes | None:
     axis_positions = list(reversed(positions)) if raid_mode else positions
     max_group_size = max(1, max((len(group) for group in groups.values()), default=1))
     if raid_mode:
-        lane_count = max(7, max_group_size)
         inner_width = width - margin * 2
-        tile_width = inner_width / lane_count
-        marker_diameter = min(42, max(14, int(tile_width) - 7))
-        row_height = max(70, int(tile_width))
-        columns, map_header, map_top = lane_count, 0, 128
+        tile_width = 260
+        marker_diameter = min(42, max(14, int(tile_width / max_group_size) - 7))
+        columns, map_header, map_top = 1, 0, 128
+        row_height = max(70, marker_diameter + 17)
         map_height = len(axis_positions) * row_height
     else:
         width = max(480, min(720, margin * 2 + len(axis_positions) * 72))
@@ -2214,7 +2213,7 @@ def render_combat_status_png(session: CombatSession) -> bytes | None:
         draw.text((margin + 12, 97), " · ".join(detail_parts) or ("상대 위치" if main_enemy else "적 없음"),
                   font=font_small, fill="#d3b6a5")
         if main_enemy and main_enemy.max_hp > 0:
-            bx, by, bw, bh = margin + 204, 82, width - margin - (margin + 216), 20
+            bx, by, bw, bh = margin + max(128, int(width * 0.42)), 82, width - margin - (margin + max(128, int(width * 0.42)) + 12), 20
             draw.rounded_rectangle((bx, by, bx + bw, by + bh), radius=6, fill="#4a3c36")
             ratio = min(1.0, max(0.0, main_enemy.hp / main_enemy.max_hp))
             if ratio > 0:
@@ -2222,7 +2221,9 @@ def render_combat_status_png(session: CombatSession) -> bytes | None:
             draw.text((bx + bw / 2, by + bh / 2), f"{main_enemy.hp} / {main_enemy.max_hp}",
                       font=font_small, fill="#ffffff", anchor="mm", stroke_width=1, stroke_fill="#14201b")
 
-    map_left, map_right = margin, width - margin
+    map_width = tile_width if raid_mode else inner_width
+    map_left = (width - map_width) / 2 if raid_mode else margin
+    map_right = map_left + map_width
     cell_colors = ((25, 46, 41, 86), (29, 56, 45, 96))
     palette = ("#4c536f", "#42655d", "#765a48", "#69517a", "#526b80", "#725c68", "#55734d", "#79694a")
 
@@ -2292,25 +2293,22 @@ def render_combat_status_png(session: CombatSession) -> bytes | None:
                       anchor="mm", stroke_width=1, stroke_fill="#14201b")
 
     if raid_mode:
-        lane_width = inner_width / columns
+        map_y = map_top
         for row, position in enumerate(axis_positions):
-            y0, y1 = map_top + row * row_height, map_top + (row + 1) * row_height
+            y0, y1 = map_y, map_y + row_height
             draw.rectangle((map_left + 1, y0 + 1, map_right - 1, y1), fill=cell_colors[row % 2])
             if position in hazards:
                 draw.rectangle((map_left + 2, y0 + 2, map_right - 2, y1 - 1),
                                fill=(183, 54, 51, 105), outline=(238, 103, 95, 185), width=2)
             if row:
                 draw.line((map_left, y0, map_right, y0), fill="#91a99d77", width=1)
-            for lane in range(1, columns):
-                x = map_left + lane * lane_width
-                draw.line((x, y0, x, y1), fill="#91a99d55", width=1)
             group = groups.get(position, [])
-            group_count = len(group)
+            slot_width = tile_width / max(1, len(group))
             for group_index, (participant_index, member) in enumerate(group):
-                lane = min(columns - 1, int((group_index + 0.5) * columns / max(1, group_count)))
-                center_x = map_left + (lane + 0.5) * lane_width
+                center_x = map_left + slot_width * (group_index + 0.5)
                 y = y0 + (row_height - (marker_diameter + 17)) / 2
-                draw_marker(participant_index, member, center_x, y, lane_width)
+                draw_marker(participant_index, member, center_x, y, slot_width)
+            map_y = y1
         draw.rounded_rectangle((map_left, map_top, map_right, map_top + map_height), radius=10,
                                outline="#789086aa", width=1)
     else:

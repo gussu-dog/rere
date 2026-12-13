@@ -2064,7 +2064,7 @@ def render_combat_status_png(session: CombatSession) -> bytes | None:
     if not members:
         return None
 
-    width, margin = 600, 20
+    width, margin = 480, 12
     inner_width = width - margin * 2
     current = session.participants[session.turn_index]
     enemies = [member for _, member in members if member.enemy_id and member.enemy_id != "minion"]
@@ -2107,7 +2107,7 @@ def render_combat_status_png(session: CombatSession) -> bytes | None:
     row_height = marker_diameter + 22
     max_rows = max(1, max((math.ceil(len(group) / columns) for group in groups.values()), default=1))
     map_top, map_header = 128, 30
-    map_height = max(170, map_header + max_rows * row_height + 10)
+    map_height = max(260, map_header + max_rows * row_height + 10)
 
     def state_names(member: CombatParticipant) -> list[str]:
         labels: list[str] = []
@@ -2177,9 +2177,9 @@ def render_combat_status_png(session: CombatSession) -> bytes | None:
     height = map_top + map_height + footer_height + 20
     image = Image.new("RGBA", (width, height), "#0f1d19")
     draw = ImageDraw.Draw(image, "RGBA")
-    font_title = combat_image_font(17)
-    font_small = combat_image_font(10)
-    font_body = combat_image_font(12)
+    font_title = combat_image_font(18)
+    font_small = combat_image_font(12)
+    font_body = combat_image_font(14)
     draw.rounded_rectangle((0, 0, width - 1, height - 1), radius=18, fill="#10231f", outline="#315147", width=2)
     draw.text((margin, 15), f"레이드 · {enemy_name}", font=font_title, fill="#f0f4ee")
     draw.text((width - margin, 17), f"{session.round_number}라운드", font=font_body, fill="#f0bd65", anchor="ra")
@@ -2199,7 +2199,7 @@ def render_combat_status_png(session: CombatSession) -> bytes | None:
     draw.text((margin + 12, 97), " · ".join(detail_parts) or ("상대 위치" if main_enemy else "적 없음"),
               font=font_small, fill="#d3b6a5")
     if main_enemy and main_enemy.max_hp > 0:
-        bx, by, bw, bh = margin + 300, 82, width - margin - (margin + 312), 20
+        bx, by, bw, bh = margin + 204, 82, width - margin - (margin + 216), 20
         draw.rounded_rectangle((bx, by, bx + bw, by + bh), radius=6, fill="#4a3c36")
         ratio = min(1.0, max(0.0, main_enemy.hp / main_enemy.max_hp))
         if ratio > 0:
@@ -2233,10 +2233,13 @@ def render_combat_status_png(session: CombatSession) -> bytes | None:
 
         group = groups.get(position, [])
         slot_width = tile_width / columns
+        occupied_height = max_rows * row_height
+        available_height = map_height - map_header - 8
+        group_offset = max(0, (available_height - occupied_height) // 2)
         for group_index, (participant_index, member) in enumerate(group):
             col, row = group_index % columns, group_index // columns
             center_x = x0 + slot_width * (col + 0.5)
-            y = map_top + map_header + 5 + row * row_height
+            y = map_top + map_header + group_offset + row * row_height
             center_y = y + marker_diameter / 2
             box = (int(center_x - marker_diameter / 2), int(y),
                    int(center_x + marker_diameter / 2), int(y + marker_diameter))
@@ -2249,7 +2252,7 @@ def render_combat_status_png(session: CombatSession) -> bytes | None:
             outline = "#79d6a1" if member is current else "#a8b9b0"
             draw.ellipse(box, fill=fill, outline=outline, width=3 if member is current else 1)
             label = member.character_name
-            base_size = 12 if marker_diameter >= 34 else 9
+            base_size = 15 if marker_diameter >= 34 else 11
             chosen_font = combat_image_font(7)
             if hasattr(ImageFont, "truetype"):
                 for test_size in range(base_size, 6, -1):
@@ -2284,7 +2287,7 @@ def render_combat_status_png(session: CombatSession) -> bytes | None:
                     draw.rounded_rectangle((bar_x0, bar_y0, bar_x0 + max(6, int(bar_width * hp_ratio)), bar_y1),
                                            radius=4, fill=bar_fill)
                 draw.text(((bar_x0 + bar_x1) / 2, (bar_y0 + bar_y1) / 2),
-                          f"{member.hp}/{member.max_hp}", font=combat_image_font(8 if bar_width >= 27 else 7), fill="#ffffff",
+                          f"{member.hp}/{member.max_hp}", font=combat_image_font(10 if bar_width >= 27 else 8), fill="#ffffff",
                           anchor="mm", stroke_width=1, stroke_fill="#14201b")
 
     footer_y = map_top + map_height + 12
@@ -2314,19 +2317,16 @@ def render_combat_status_png(session: CombatSession) -> bytes | None:
     return output.getvalue()
 
 
-def combat_status_image_parts(session: CombatSession) -> tuple[discord.Embed | None, discord.File | None]:
+def combat_status_image_file(session: CombatSession) -> discord.File | None:
     try:
         png = render_combat_status_png(session)
         if png is None:
-            return None, None
+            return None
         filename = "raid-status.png"
-        image_file = discord.File(io.BytesIO(png), filename=filename)
-        embed = discord.Embed(colour=discord.Colour.from_rgb(16, 35, 31))
-        embed.set_image(url=f"attachment://{filename}")
-        return embed, image_file
+        return discord.File(io.BytesIO(png), filename=filename)
     except Exception as exc:
         print(f"Combat status image render failed ({type(exc).__name__}).")
-        return None, None
+        return None
 
 
 def combat_targets(session: CombatSession, weapon: CombatWeapon | None = None) -> list[int]:
@@ -2466,9 +2466,8 @@ def render_combat_session(session: CombatSession, prompt: str | None = None) -> 
         sections.append("선공 동률 판정\n" + "\n".join(plain_text(entry) for entry in session.initiative_logs[-2:]))
     sections.append("")
     log_section_index = len(sections) - 1
-    sections.append("전장 상황은 아래 레이드 지도에서 확인해 주세요."
-                    if session.mode == "레이드" and Image is not None and resolve_combat_font_path() is not None
-                    else render_combat_field(session))
+    if not (session.mode == "레이드" and Image is not None and resolve_combat_font_path() is not None):
+        sections.append(render_combat_field(session))
     if prompt:
         sections.append(prompt)
     briefing = session.briefing or f"{current.character_name}의 턴이에요!"
@@ -3268,16 +3267,16 @@ async def publish_combat_panel(session: CombatSession, view: discord.ui.View | N
     # Use the bot-authenticated message endpoint even for an old slash-command response.
     old_message = previous.channel.get_partial_message(previous.id)
     content = render_combat_session(session)
-    embed, image_file = combat_status_image_parts(session)
-    image_kwargs = {"embed": embed, "file": image_file} if embed and image_file else {}
+    image_file = combat_status_image_file(session)
+    image_kwargs = {"file": image_file} if image_file else {}
     try:
         new_message = await previous.channel.send(
             content, view=view, allowed_mentions=discord.AllowedMentions.none(), **image_kwargs,
         )
     except (discord.HTTPException, OSError) as exc:
         print(f"Combat panel repost failed ({type(exc).__name__}).")
-        embed, image_file = combat_status_image_parts(session)
-        edit_kwargs = ({"embeds": [embed], "attachments": [image_file]} if embed and image_file else
+        image_file = combat_status_image_file(session)
+        edit_kwargs = ({"embeds": [], "attachments": [image_file]} if image_file else
                        {"embeds": [], "attachments": []} if session.mode == "레이드" and session.phase == "combat" else {})
         session.message = await old_message.edit(content=content, view=view, **edit_kwargs)
         return
@@ -3297,8 +3296,8 @@ async def publish_combat_panel(session: CombatSession, view: discord.ui.View | N
 async def show_raid_event(session: CombatSession, text: str) -> None:
     append_combat_log(session, text)
     session.recent_logs = session.recent_logs[-COMBAT_RECENT_LOG_LIMIT:]
-    embed, image_file = combat_status_image_parts(session)
-    edit_kwargs = ({"embeds": [embed], "attachments": [image_file]} if embed and image_file else
+    image_file = combat_status_image_file(session)
+    edit_kwargs = ({"embeds": [], "attachments": [image_file]} if image_file else
                    {"embeds": [], "attachments": []} if session.mode == "레이드" and session.phase == "combat" else {})
     await session.message.edit(content=render_combat_session(session), view=None, **edit_kwargs)
     await asyncio.sleep(0.7)

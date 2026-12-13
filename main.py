@@ -2067,7 +2067,7 @@ def combat_status_labels(session: CombatSession, member: CombatParticipant) -> l
         labels.append(f"마비 {member.paralysis_stacks}중첩(패널티 +{member.paralysis_stacks} · 1턴 남음)")
     for effect in active_combat_statuses(session, member):
         kinds = "·".join(effect.spec.kinds)
-        labels.append(f"{kinds}({status_escape_label(effect.spec)})")
+        labels.append(f"{kinds}(해제조건: {status_escape_label(effect.spec)})")
     if maintaining_combat_shock(session, member):
         labels.append("충격 유지")
     if member.cover_active and combat_is_active(member):

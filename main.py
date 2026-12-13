@@ -2005,6 +2005,7 @@ def render_combat_field(session: CombatSession) -> str:
 
 
 _COMBAT_FONT_CACHE: dict[int, Any] = {}
+COMBAT_VISUAL_MODES = frozenset({"레이드", "개인전", "팀전"})
 _COMBAT_FONT_PATHS = (
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
@@ -2055,17 +2056,17 @@ def combat_image_font(size: int) -> Any:
 
 
 def render_combat_status_png(session: CombatSession) -> bytes | None:
-    """Render a compact raid map. Multiple combatants in one position are laid out in slots."""
+    """Render a grid map: raid distance runs vertically, PvP distance runs horizontally."""
     if (Image is None or ImageDraw is None or ImageFont is None or resolve_combat_font_path() is None
-            or session.mode != "레이드" or session.phase != "combat"):
+            or session.mode not in COMBAT_VISUAL_MODES or session.phase != "combat"):
         return None
 
     members = [(i, member) for i, member in enumerate(session.participants) if combat_is_present(member)]
     if not members:
         return None
 
+    raid_mode = session.mode == "레이드"
     width, margin = 480, 12
-    inner_width = width - margin * 2
     current = session.participants[session.turn_index]
     enemies = [member for _, member in members if member.enemy_id and member.enemy_id != "minion"]
     principal_enemies = [member for member in enemies if not kitchen.is_enemy(member)]
@@ -2101,13 +2102,26 @@ def render_combat_status_png(session: CombatSession) -> bytes | None:
     for group in groups.values():
         group.sort(key=lambda item: (not bool(item[1].enemy_id), item[0]))
 
-    tile_width = inner_width / len(positions)
-    columns = 2 if tile_width >= 46 else 1
-    marker_diameter = min(42, max(14, int(tile_width / columns) - 7))
-    row_height = marker_diameter + 22
-    max_rows = max(1, max((math.ceil(len(group) / columns) for group in groups.values()), default=1))
-    map_top, map_header = 128, 30
-    map_height = max(260, map_header + max_rows * row_height + 10)
+    axis_positions = list(reversed(positions)) if raid_mode else positions
+    max_group_size = max(1, max((len(group) for group in groups.values()), default=1))
+    if raid_mode:
+        lane_count = max(7, max_group_size)
+        inner_width = width - margin * 2
+        tile_width = inner_width / lane_count
+        marker_diameter = min(42, max(14, int(tile_width) - 7))
+        row_height = max(70, int(tile_width))
+        columns, map_header, map_top = lane_count, 0, 128
+        map_height = len(axis_positions) * row_height
+    else:
+        width = max(480, min(720, margin * 2 + len(axis_positions) * 72))
+        inner_width = width - margin * 2
+        tile_width = inner_width / len(axis_positions)
+        columns = 2 if tile_width >= 46 else 1
+        marker_diameter = min(42, max(14, int(tile_width / columns) - 7))
+        row_height = marker_diameter + 22
+        max_rows = max(1, math.ceil(max_group_size / columns))
+        map_header, map_top = 8, 72
+        map_height = map_header + max_rows * row_height + 10
 
     def state_names(member: CombatParticipant) -> list[str]:
         labels: list[str] = []
@@ -2180,130 +2194,151 @@ def render_combat_status_png(session: CombatSession) -> bytes | None:
     font_title = combat_image_font(20)
     font_small = combat_image_font(13)
     font_body = combat_image_font(16)
-    draw.text((margin, 15), f"레이드 · {enemy_name}", font=font_title, fill="#f0f4ee")
+    title = f"레이드 · {enemy_name}" if raid_mode else f"모의전투 · {session.mode}"
+    draw.text((margin, 15), title, font=font_title, fill="#f0f4ee")
     draw.text((width - margin, 17), f"{session.round_number}라운드", font=font_body, fill="#f0bd65", anchor="ra")
     draw.text((margin, 43), "현재 차례", font=font_small, fill="#a8b9b0")
     draw.text((margin + 57, 42), current_name, font=font_body, fill="#79d6a1")
 
-    boss_box = (margin, 66, width - margin, 116)
-    draw.line((margin, boss_box[3], width - margin, boss_box[3]), fill="#78908688", width=1)
-    draw.text((margin + 12, 78), main_enemy.character_name if main_enemy else "전투 중", font=font_body, fill="#fff4eb")
-    detail_parts = []
-    if main_enemy and main_enemy.armor:
-        detail_parts.append(f"장갑 {main_enemy.armor}")
-    if main_enemy and main_enemy.enemy_id == "mage":
-        detail_parts.append(f"마력장벽 {main_enemy.mana_barrier}")
-    if main_enemy and main_enemy.enemy_id == "dummy":
-        detail_parts.append(f"누적 피해 {main_enemy.damage_received}")
-    draw.text((margin + 12, 97), " · ".join(detail_parts) or ("상대 위치" if main_enemy else "적 없음"),
-              font=font_small, fill="#d3b6a5")
-    if main_enemy and main_enemy.max_hp > 0:
-        bx, by, bw, bh = margin + 204, 82, width - margin - (margin + 216), 20
-        draw.rounded_rectangle((bx, by, bx + bw, by + bh), radius=6, fill="#4a3c36")
-        ratio = min(1.0, max(0.0, main_enemy.hp / main_enemy.max_hp))
-        if ratio > 0:
-            draw.rounded_rectangle((bx, by, bx + max(8, int(bw * ratio)), by + bh), radius=6, fill="#cf675d")
-        draw.text((bx + bw / 2, by + bh / 2), f"{main_enemy.hp} / {main_enemy.max_hp}",
-                  font=font_small, fill="#ffffff", anchor="mm", stroke_width=1, stroke_fill="#14201b")
+    if raid_mode:
+        boss_box = (margin, 66, width - margin, 116)
+        draw.line((margin, boss_box[3], width - margin, boss_box[3]), fill="#78908688", width=1)
+        draw.text((margin + 12, 78), main_enemy.character_name if main_enemy else "전투 중", font=font_body, fill="#fff4eb")
+        detail_parts = []
+        if main_enemy and main_enemy.armor:
+            detail_parts.append(f"장갑 {main_enemy.armor}")
+        if main_enemy and main_enemy.enemy_id == "mage":
+            detail_parts.append(f"마력장벽 {main_enemy.mana_barrier}")
+        if main_enemy and main_enemy.enemy_id == "dummy":
+            detail_parts.append(f"누적 피해 {main_enemy.damage_received}")
+        draw.text((margin + 12, 97), " · ".join(detail_parts) or ("상대 위치" if main_enemy else "적 없음"),
+                  font=font_small, fill="#d3b6a5")
+        if main_enemy and main_enemy.max_hp > 0:
+            bx, by, bw, bh = margin + 204, 82, width - margin - (margin + 216), 20
+            draw.rounded_rectangle((bx, by, bx + bw, by + bh), radius=6, fill="#4a3c36")
+            ratio = min(1.0, max(0.0, main_enemy.hp / main_enemy.max_hp))
+            if ratio > 0:
+                draw.rounded_rectangle((bx, by, bx + max(8, int(bw * ratio)), by + bh), radius=6, fill="#cf675d")
+            draw.text((bx + bw / 2, by + bh / 2), f"{main_enemy.hp} / {main_enemy.max_hp}",
+                      font=font_small, fill="#ffffff", anchor="mm", stroke_width=1, stroke_fill="#14201b")
 
     map_left, map_right = margin, width - margin
-    draw.rounded_rectangle((map_left, map_top, map_right, map_top + map_height), radius=10,
-                           outline="#789086aa", width=1)
-    main_enemy_positions = [enemy.position for enemy in distance_enemies]
-    band_colors = {"먼": (25, 46, 41, 86), "보통": (29, 56, 45, 96), "근": (36, 64, 47, 108)}
-    for slot, position in enumerate(positions):
-        x0 = map_left + slot * tile_width
-        x1 = map_left + (slot + 1) * tile_width
-        if main_enemy_positions:
-            gap = min(abs(position - enemy_position) for enemy_position in main_enemy_positions)
-            band = "근" if gap <= 1 else "보통" if gap == 2 else "먼"
-        else:
-            band = "보통"
-        draw.rectangle((int(x0), map_top + 1, int(x1), map_top + map_height - 1), fill=band_colors[band])
-        band_label = {"먼": "먼거리", "보통": "보통", "근": "근거리"}[band]
-        if tile_width < 64:
-            band_label = {"먼": "먼", "보통": "보", "근": "근"}[band]
-        draw.text(((x0 + x1) / 2, map_top + 15), band_label, font=font_small, fill="#a8b9b0", anchor="mm")
-        if slot:
-            draw.line((int(x0), map_top + 1, int(x0), map_top + map_height - 1), fill="#91a99d55", width=1)
-        if position in hazards:
-            draw.rounded_rectangle((int(x0) + 2, map_top + map_header, int(x1) - 2, map_top + map_height - 4),
-                                   radius=7, fill=(183, 54, 51, 105), outline=(238, 103, 95, 185), width=2)
+    cell_colors = ((25, 46, 41, 86), (29, 56, 45, 96))
+    palette = ("#4c536f", "#42655d", "#765a48", "#69517a", "#526b80", "#725c68", "#55734d", "#79694a")
 
-        group = groups.get(position, [])
-        slot_width = tile_width / columns
-        occupied_height = max_rows * row_height
-        available_height = map_height - map_header - 8
-        group_offset = max(0, (available_height - occupied_height) // 2)
-        for group_index, (participant_index, member) in enumerate(group):
-            col, row = group_index % columns, group_index // columns
-            center_x = x0 + slot_width * (col + 0.5)
-            y = map_top + map_header + group_offset + row * row_height
-            center_y = y + marker_diameter / 2
-            box = (int(center_x - marker_diameter / 2), int(y),
-                   int(center_x + marker_diameter / 2), int(y + marker_diameter))
-            if member.enemy_id:
-                fill = "#79463e" if member.enemy_id != "minion" else "#8b6336"
-            else:
-                palette = ("#4c536f", "#42655d", "#765a48", "#69517a", "#526b80", "#725c68", "#55734d", "#79694a")
-                player_order = sum(not previous.enemy_id for _, previous in members[:participant_index])
-                fill = palette[player_order % len(palette)]
-            outline = "#79d6a1" if member is current else "#a8b9b0"
-            draw.ellipse(box, fill=fill, outline=outline, width=3 if member is current else 1)
-            label_words = member.character_name.split() or [member.character_name]
-            base_size = 17 if marker_diameter >= 34 else 12
-            chosen_font = combat_image_font(7)
-            label = " ".join(label_words)
-            for test_size in range(base_size, 6, -1):
-                candidate_font = combat_image_font(test_size)
-                lines: list[str] = []
-                line = ""
-                for word in label_words:
-                    candidate = f"{line} {word}" if line else word
-                    text_box = draw.textbbox((0, 0), candidate, font=candidate_font)
-                    if line and text_box[2] - text_box[0] > marker_diameter - 4:
-                        lines.append(line)
-                        line = word
-                    else:
-                        line = candidate
-                if line:
+    def draw_marker(participant_index: int, member: CombatParticipant, center_x: float,
+                    y: float, slot_width: float) -> None:
+        center_y = y + marker_diameter / 2
+        box = (int(center_x - marker_diameter / 2), int(y),
+               int(center_x + marker_diameter / 2), int(y + marker_diameter))
+        if member.enemy_id:
+            fill = "#79463e" if member.enemy_id != "minion" else "#8b6336"
+        else:
+            player_order = sum(not previous.enemy_id for _, previous in members[:participant_index])
+            fill = palette[player_order % len(palette)]
+        draw.ellipse(box, fill=fill, outline="#79d6a1" if member is current else "#a8b9b0",
+                     width=3 if member is current else 1)
+        label_words = member.character_name.split() or [member.character_name]
+        base_size = 17 if marker_diameter >= 34 else 12
+        chosen_font = combat_image_font(7)
+        label = " ".join(label_words)
+        for test_size in range(base_size, 6, -1):
+            candidate_font = combat_image_font(test_size)
+            lines: list[str] = []
+            line = ""
+            for word in label_words:
+                candidate = f"{line} {word}" if line else word
+                text_box = draw.textbbox((0, 0), candidate, font=candidate_font)
+                if line and text_box[2] - text_box[0] > marker_diameter - 4:
                     lines.append(line)
-                candidate_label = "\n".join(lines)
-                text_box = draw.multiline_textbbox((0, 0), candidate_label, font=candidate_font,
-                                                   spacing=0, align="center", stroke_width=1)
-                label = candidate_label
-                chosen_font = candidate_font
-                if (text_box[2] - text_box[0] <= marker_diameter - 4
-                        and text_box[3] - text_box[1] <= marker_diameter - 4):
-                    break
+                    line = word
+                else:
+                    line = candidate
+            if line:
+                lines.append(line)
+            candidate_label = "\n".join(lines)
+            text_box = draw.multiline_textbbox((0, 0), candidate_label, font=candidate_font,
+                                               spacing=0, align="center", stroke_width=1)
+            label, chosen_font = candidate_label, candidate_font
+            if (text_box[2] - text_box[0] <= marker_diameter - 4
+                    and text_box[3] - text_box[1] <= marker_diameter - 4):
+                break
+        draw.multiline_text((center_x, center_y), label, font=chosen_font, fill="#ffffff", anchor="mm",
+                            align="center", spacing=0, stroke_width=1, stroke_fill="#18211d")
+
+        if participant_index in targeted:
+            target_x, target_y = center_x + marker_diameter / 2 - 4, y - 5
+            radius = max(5, min(7, marker_diameter / 5))
+            draw.ellipse((target_x - radius, target_y - radius, target_x + radius, target_y + radius),
+                         outline="#ff6961", width=2)
+            draw.line((target_x - radius - 4, target_y, target_x + radius + 4, target_y), fill="#ff6961", width=1)
+            draw.line((target_x, target_y - radius - 4, target_x, target_y + radius + 4), fill="#ff6961", width=1)
             draw.multiline_text((center_x, center_y), label, font=chosen_font, fill="#ffffff", anchor="mm",
                                 align="center", spacing=0, stroke_width=1, stroke_fill="#18211d")
 
-            if participant_index in targeted:
-                # The crosshair is outline-only; it overlays the marker without moving the name.
-                target_x, target_y = center_x + marker_diameter / 2 - 4, y - 5
-                radius = max(5, min(7, marker_diameter / 5))
-                draw.ellipse((target_x - radius, target_y - radius, target_x + radius, target_y + radius),
-                             outline="#ff6961", width=2)
-                draw.line((target_x - radius - 4, target_y, target_x + radius + 4, target_y), fill="#ff6961", width=1)
-                draw.line((target_x, target_y - radius - 4, target_x, target_y + radius + 4), fill="#ff6961", width=1)
-                # Keep the centered name visually on top of the transparent reticle.
-                draw.multiline_text((center_x, center_y), label, font=chosen_font, fill="#ffffff", anchor="mm",
-                                    align="center", spacing=0, stroke_width=1, stroke_fill="#18211d")
+        bar_width = min(int(slot_width) - 3, marker_diameter + 14)
+        if member.max_hp > 0 and bar_width >= 16:
+            bar_x0, bar_y0 = int(center_x - bar_width / 2), int(y + marker_diameter + 2)
+            bar_x1, bar_y1 = bar_x0 + bar_width, bar_y0 + 15
+            draw.rounded_rectangle((bar_x0, bar_y0, bar_x1, bar_y1), radius=4, fill="#3a4940")
+            hp_ratio = min(1.0, max(0.0, member.hp / member.max_hp))
+            if hp_ratio > 0:
+                bar_fill = "#cf675d" if member.enemy_id else "#73bf8e"
+                draw.rounded_rectangle((bar_x0, bar_y0, bar_x0 + max(6, int(bar_width * hp_ratio)), bar_y1),
+                                       radius=4, fill=bar_fill)
+            hp_font = combat_image_font(11 if bar_width >= 34 else 9 if bar_width >= 25 else 8)
+            draw.text(((bar_x0 + bar_x1) / 2, (bar_y0 + bar_y1) / 2),
+                      f"{member.hp}/{member.max_hp}", font=hp_font, fill="#ffffff",
+                      anchor="mm", stroke_width=1, stroke_fill="#14201b")
 
-            bar_width = min(int(slot_width) - 3, marker_diameter + 14)
-            if member.max_hp > 0 and bar_width >= 16:
-                bar_x0, bar_y0 = int(center_x - bar_width / 2), int(y + marker_diameter + 2)
-                bar_x1, bar_y1 = bar_x0 + bar_width, bar_y0 + 15
-                draw.rounded_rectangle((bar_x0, bar_y0, bar_x1, bar_y1), radius=4, fill="#3a4940")
-                hp_ratio = min(1.0, max(0.0, member.hp / member.max_hp))
-                if hp_ratio > 0:
-                    bar_fill = "#cf675d" if member.enemy_id else "#73bf8e"
-                    draw.rounded_rectangle((bar_x0, bar_y0, bar_x0 + max(6, int(bar_width * hp_ratio)), bar_y1),
-                                           radius=4, fill=bar_fill)
-                draw.text(((bar_x0 + bar_x1) / 2, (bar_y0 + bar_y1) / 2),
-                          f"{member.hp}/{member.max_hp}", font=combat_image_font(11 if bar_width >= 34 else 9 if bar_width >= 25 else 8), fill="#ffffff",
-                          anchor="mm", stroke_width=1, stroke_fill="#14201b")
+    if raid_mode:
+        lane_width = inner_width / columns
+        for row, position in enumerate(axis_positions):
+            y0, y1 = map_top + row * row_height, map_top + (row + 1) * row_height
+            draw.rectangle((map_left + 1, y0 + 1, map_right - 1, y1), fill=cell_colors[row % 2])
+            if position in hazards:
+                draw.rectangle((map_left + 2, y0 + 2, map_right - 2, y1 - 1),
+                               fill=(183, 54, 51, 105), outline=(238, 103, 95, 185), width=2)
+            if row:
+                draw.line((map_left, y0, map_right, y0), fill="#91a99d77", width=1)
+            for lane in range(1, columns):
+                x = map_left + lane * lane_width
+                draw.line((x, y0, x, y1), fill="#91a99d55", width=1)
+            group = groups.get(position, [])
+            group_count = len(group)
+            for group_index, (participant_index, member) in enumerate(group):
+                lane = min(columns - 1, int((group_index + 0.5) * columns / max(1, group_count)))
+                center_x = map_left + (lane + 0.5) * lane_width
+                y = y0 + (row_height - (marker_diameter + 17)) / 2
+                draw_marker(participant_index, member, center_x, y, lane_width)
+        draw.rounded_rectangle((map_left, map_top, map_right, map_top + map_height), radius=10,
+                               outline="#789086aa", width=1)
+    else:
+        tile_width = inner_width / len(axis_positions)
+        for slot, position in enumerate(axis_positions):
+            x0 = map_left + slot * tile_width
+            x1 = map_left + (slot + 1) * tile_width
+            draw.rectangle((int(x0), map_top + 1, int(x1), map_top + map_height - 1),
+                           fill=cell_colors[slot % 2])
+            if slot:
+                draw.line((int(x0), map_top, int(x0), map_top + map_height), fill="#91a99d77", width=1)
+            if position in hazards:
+                draw.rectangle((int(x0) + 2, map_top + map_header + 1, int(x1) - 2, map_top + map_height - 2),
+                               fill=(183, 54, 51, 105), outline=(238, 103, 95, 185), width=2)
+            group = groups.get(position, [])
+            group_columns = min(columns, max(1, len(group)))
+            max_rows = max(1, math.ceil(max_group_size / columns))
+            group_rows = math.ceil(len(group) / group_columns)
+            group_offset = max(0, (max_rows - group_rows) * row_height / 2)
+            for group_index, (participant_index, member) in enumerate(group):
+                row, col = divmod(group_index, group_columns)
+                row_member_count = min(group_columns, len(group) - row * group_columns)
+                slot_width = tile_width / row_member_count
+                center_x = x0 + slot_width * (col + 0.5)
+                y = map_top + map_header + group_offset + row * row_height
+                draw_marker(participant_index, member, center_x, y, slot_width)
+        draw.rounded_rectangle((map_left, map_top, map_right, map_top + map_height), radius=10,
+                               outline="#789086aa", width=1)
 
     footer_y = map_top + map_height + 12
     if status_rows:
@@ -2350,7 +2385,7 @@ async def edit_combat_message(
     target = message or session.message
     if target is None:
         raise RuntimeError("Combat message is missing")
-    if session.mode == "레이드" and session.phase == "combat" and "attachments" not in kwargs:
+    if session.mode in COMBAT_VISUAL_MODES and session.phase == "combat" and "attachments" not in kwargs:
         image_file = combat_status_image_file(session)
         kwargs["embeds"] = []
         kwargs["attachments"] = [image_file] if image_file else []
@@ -2413,10 +2448,10 @@ def render_combat_session(session: CombatSession, prompt: str | None = None) -> 
             f"{' · 기권' if member.forfeited else ' · 제물' if member.sacrificed else ' · 기절' if member.unconscious else ' · 손질 완료' if kitchen.is_enemy(member) and member.hp <= 0 else ' · 전투불능' if member.hp <= 0 else ''}")
             for member in roster_members
         )
-        if session.mode == "레이드" and Image is not None and resolve_combat_font_path() is not None:
+        if session.mode in COMBAT_VISUAL_MODES and Image is not None and resolve_combat_font_path() is not None:
             roster = "\n".join(
                 f"{'▶ ' if member is session.participants[session.turn_index] else ''}"
-                f"{member.character_name}(민첩 {member.dexterity})"
+                f"{member.character_name}{' · ' + member.team if session.mode == '팀전' else ''}(민첩 {member.dexterity})"
                 f"{' · 기절' if member.unconscious else ' · 탈락' if not combat_is_present(member) else ''}"
                 for member in roster_members
             )
@@ -2494,7 +2529,7 @@ def render_combat_session(session: CombatSession, prompt: str | None = None) -> 
         sections.append("선공 동률 판정\n" + "\n".join(plain_text(entry) for entry in session.initiative_logs[-2:]))
     sections.append("")
     log_section_index = len(sections) - 1
-    if not (session.mode == "레이드" and Image is not None and resolve_combat_font_path() is not None):
+    if not (session.mode in COMBAT_VISUAL_MODES and Image is not None and resolve_combat_font_path() is not None):
         sections.append(render_combat_field(session))
     if prompt:
         sections.append(prompt)
@@ -3305,7 +3340,7 @@ async def publish_combat_panel(session: CombatSession, view: discord.ui.View | N
         print(f"Combat panel repost failed ({type(exc).__name__}).")
         image_file = combat_status_image_file(session)
         edit_kwargs = ({"embeds": [], "attachments": [image_file]} if image_file else
-                       {"embeds": [], "attachments": []} if session.mode == "레이드" and session.phase == "combat" else {})
+                       {"embeds": [], "attachments": []} if session.mode in COMBAT_VISUAL_MODES and session.phase == "combat" else {})
         session.message = await old_message.edit(content=content, view=view, **edit_kwargs)
         return
     session.message = new_message
@@ -3326,7 +3361,7 @@ async def show_raid_event(session: CombatSession, text: str) -> None:
     session.recent_logs = session.recent_logs[-COMBAT_RECENT_LOG_LIMIT:]
     image_file = combat_status_image_file(session)
     edit_kwargs = ({"embeds": [], "attachments": [image_file]} if image_file else
-                   {"embeds": [], "attachments": []} if session.mode == "레이드" and session.phase == "combat" else {})
+                   {"embeds": [], "attachments": []} if session.mode in COMBAT_VISUAL_MODES and session.phase == "combat" else {})
     await edit_combat_message(session, content=render_combat_session(session), view=None, **edit_kwargs)
     await asyncio.sleep(0.7)
 
@@ -4648,7 +4683,7 @@ class CombatView(CombatActionView):
             session.briefing = f"{current.character_name}의 이동 판정 결과를 적용하고 있어요."
             image_file = combat_status_image_file(session)
             image_kwargs = ({"embeds": [], "attachments": [image_file]} if image_file else
-                            {"embeds": [], "attachments": []} if session.mode == "레이드" and session.phase == "combat" else {})
+                            {"embeds": [], "attachments": []} if session.mode in COMBAT_VISUAL_MODES and session.phase == "combat" else {})
             await edit_combat_message(session, message=interaction.message,
                                       content=render_combat_session(session), view=None, **image_kwargs)
             await asyncio.sleep(0.7)

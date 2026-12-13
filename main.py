@@ -2055,6 +2055,49 @@ def combat_image_font(size: int) -> Any:
     return _COMBAT_FONT_CACHE[size]
 
 
+def combat_status_labels(session: CombatSession, member: CombatParticipant) -> list[str]:
+    labels: list[str] = []
+    if member.unconscious:
+        labels.append("기절")
+    if member.major_wound:
+        labels.append("중상")
+    elif member.temporarily_treated:
+        labels.append("임시처치")
+    if member.paralyzed:
+        labels.append(f"마비 {member.paralysis_stacks}중첩(패널티 +{member.paralysis_stacks} · 1턴 남음)")
+    for effect in active_combat_statuses(session, member):
+        kinds = "·".join(effect.spec.kinds)
+        labels.append(f"{kinds}({status_escape_label(effect.spec)} 해제 전)")
+    if maintaining_combat_shock(session, member):
+        labels.append("충격 유지(해제 전)")
+    if member.cover_active and combat_is_active(member):
+        labels.append("엄폐 중(다음 차례까지)")
+    if member.silenced:
+        labels.append("침묵(1턴 남음)")
+    if member.madness or member.permanently_insane:
+        labels.append(combat_madness_label(member))
+    if member.dream_asleep:
+        labels.append("수면(동료 도움 전까지)")
+    if member.dream_blind:
+        labels.append("눈가리개(1턴 남음)")
+    if member.dream_betrayal:
+        labels.append("뒤바뀐 얼굴(동료 공격 · 1턴 남음)")
+    if member.domination_source is not None and member.domination_turns > 0:
+        labels.append(f"지배({member.domination_turns}턴 남음)")
+    if member.dream_forbidden:
+        labels.append("잊힌 동작(1턴 남음)")
+    if member.dream_star:
+        labels.append("종이별(턴 종료까지)")
+    if member.snared:
+        labels.append("독액에 발 묶임(이동 패널티 +1 · 1턴 남음)")
+    return labels
+
+
+def combat_status_suffix(session: CombatSession, member: CombatParticipant) -> str:
+    labels = combat_status_labels(session, member)
+    return f" · {' / '.join(labels)}" if labels else ""
+
+
 def render_combat_status_png(session: CombatSession) -> bytes | None:
     """Render a grid map: raid distance runs vertically, PvP distance runs horizontally."""
     if (Image is None or ImageDraw is None or ImageFont is None or resolve_combat_font_path() is None
@@ -2122,38 +2165,11 @@ def render_combat_status_png(session: CombatSession) -> bytes | None:
         map_header, map_top = 8, 72
         map_height = map_header + max_rows * row_height + 10
 
-    def state_names(member: CombatParticipant) -> list[str]:
-        labels: list[str] = []
-        if member.unconscious:
-            labels.append("기절")
-        if member.major_wound:
-            labels.append("중상")
-        elif member.temporarily_treated:
-            labels.append("임시처치")
-        if member.paralyzed:
-            labels.append(f"마비 {member.paralysis_stacks}")
-        if combat_is_shocked(session, member):
-            labels.append("충격")
-        if any("지속" in effect.spec.kinds for effect in active_combat_statuses(session, member)):
-            labels.append("지속")
-        if member.cover_active and combat_is_active(member):
-            labels.append("엄폐")
-        if member.silenced:
-            labels.append("침묵")
-        if member.madness or member.permanently_insane:
-            labels.append("광기")
-        if member.dream_asleep:
-            labels.append("수면")
-        if member.dream_blind:
-            labels.append("시야 차단")
-        if member.dream_betrayal:
-            labels.append("동료 공격")
-        if member.domination_source is not None:
-            labels.append("지배")
-        return labels
-
-    status_entries = [f"{member.character_name} · {' / '.join(state_names(member))}"
-                      for _, member in members if state_names(member)]
+    status_entries = []
+    for _, member in members:
+        labels = combat_status_labels(session, member)
+        if labels:
+            status_entries.append(f"{member.character_name} · {' / '.join(labels)}")
     current_name = current.character_name
     extra_note = ""
     for actor in (member for _, member in members):
@@ -2415,11 +2431,11 @@ def render_combat_session(session: CombatSession, prompt: str | None = None) -> 
             (f"{member.field_symbol} {member.character_name}(누적 피해 {member.damage_received} · HP 없음)" if member.enemy_id == "dummy" else
             f"{member.field_symbol} {member.character_name} · {'불 줄이기 필요' if session.kitchen_state.pot_warning else '약불로 조리 중'}" if kitchen.enemy_kind(member) == "pot" else
             f"{'▶ ' if member is session.participants[session.turn_index] else ''}{member.field_symbol} {member.character_name}"
+            f"{combat_status_suffix(session, member)}"
             f"{' · ' + member.team if session.mode == '팀전' else ''} · 민첩 {member.dexterity}\n"
             f"{combat_hp_bar(member)} HP {member.hp}/{member.max_hp}"
             f"{' · 장갑 ' + str(member.armor) if member.armor else ''}"
             f"{' · 마력장벽 ' + str(member.mana_barrier) if member.enemy_id == 'mage' else ''}"
-            f"{' · 침묵' if member.silenced else ''}"
             f"{' · 반격 태세' if member.guarded_round > 0 else ''}"
             f"{' · 마력 ' + str(member.magic_points) if member.magic_points is not None else ''}"
             f"{' · 이성 ' + str(member.sanity) if member.sanity is not None else ''}"
@@ -2429,28 +2445,15 @@ def render_combat_session(session: CombatSession, prompt: str | None = None) -> 
             f"{' · ' + str(member.spawn_round) + '라운드부터 행동' if member.spawn_round > session.round_number else ''}"
             f"{' · 특수기 ' + '·'.join(CHIMERA_SPECIALS[key] for key in member.enemy_specials) if member.enemy_specials else ''}"
             f"{' · 재생 후 회복 중' if member.recovering else ''}"
-            f"{' · 독액에 발 묶임(이동 패널티 +1)' if member.snared else ''}"
-            f"{' · 마비 ' + str(member.paralysis_stacks) + '중첩(패널티 +' + str(member.paralysis_stacks) + ')' if member.paralyzed else ''}"
-            f"{' · 엄폐 중' if member.cover_active and combat_is_active(member) else ''}"
-            f"{' · 【' + combat_madness_label(member) + '】' if member.madness or member.permanently_insane else ''}"
-            f"{' · 지배 1턴' if member.domination_source is not None else ''}"
-            f"{' · 꿈에 잠김' if member.dream_asleep else ''}"
-            f"{' · 눈가리개' if member.dream_blind else ''}"
-            f"{' · 뒤바뀐 얼굴(동료 공격)' if member.dream_betrayal else ''}"
-            f"{' · 종이별' if member.dream_star else ''}"
-            f"{' · 잊힌 동작' if member.dream_forbidden else ''}"
-            f"{' · 중상' if member.major_wound else ' · 임시처치' if member.temporarily_treated else ''}"
-            f"{' · 충격 유지' if maintaining_combat_shock(session, member) else ''}"
-            f"{' · 충격' if combat_is_shocked(session, member) and combat_is_active(member) else ''}"
-            f"{' · 지속' if combat_is_active(member) and any('지속' in effect.spec.kinds for effect in active_combat_statuses(session, member)) else ''}"
-            f"{' · 기권' if member.forfeited else ' · 제물' if member.sacrificed else ' · 기절' if member.unconscious else ' · 손질 완료' if kitchen.is_enemy(member) and member.hp <= 0 else ' · 전투불능' if member.hp <= 0 else ''}")
+            f"{' · 기권' if member.forfeited else ' · 제물' if member.sacrificed else ' · 손질 완료' if kitchen.is_enemy(member) and member.hp <= 0 else ' · 전투불능' if member.hp <= 0 else ''}")
             for member in roster_members
         )
         if session.mode in COMBAT_VISUAL_MODES and Image is not None and resolve_combat_font_path() is not None:
             roster = "\n".join(
                 f"{'▶ ' if member is session.participants[session.turn_index] else ''}"
                 f"{member.character_name}{' · ' + member.team if session.mode == '팀전' else ''}(민첩 {member.dexterity})"
-                f"{' · 기절' if member.unconscious else ' · 탈락' if not combat_is_present(member) else ''}"
+                f"{combat_status_suffix(session, member)}"
+                f"{' · 탈락' if not combat_is_present(member) and not member.permanently_insane else ''}"
                 for member in roster_members
             )
     elif session.mode == "팀전":

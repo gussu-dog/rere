@@ -109,6 +109,8 @@ CHEER_MESSAGES = [
 FLAT_WEBHOOK_NAME = "rere-flat-output"
 FLAT_DISPLAY_NAME = "플랫"
 MESSAGE_WEBHOOK_NAME = "rere-character-message-output"
+MESSAGE_CHARACTER_WEBHOOK_PREFIX = "rere-character-slot-"
+MESSAGE_CHARACTER_WEBHOOK_POOL_SIZE = 10
 FLAT_CHEER_MESSAGES = [
     "잠시 레레 선배가 바빠서 제가 대신 전해드립니다. 서두르지 말고, 할 수 있는 것부터 천천히 해나가면 괜찮습니다.",
     "잠시 레레 선배가 바빠서 제가 대신 전해드립니다. 오늘은 작은 일 하나만 해내도 충분합니다. 차근차근 해보시죠.",
@@ -1219,6 +1221,17 @@ def format_decimal(value: Decimal) -> str:
 
 
 registry = SheetRegistry()
+
+
+@dataclass
+class MessageWebhookPoolSlot:
+    slot_number: int
+    webhook_id: int
+    character_key: str = ""
+    avatar_hash: str = ""
+    last_used: float = 0
+
+
 intents = discord.Intents.none()
 intents.guilds = True
 intents.messages = True
@@ -1230,6 +1243,11 @@ flat_webhook_locks: dict[int, asyncio.Lock] = {}
 message_webhooks: dict[int, discord.Webhook] = {}
 message_webhook_locks: dict[int, asyncio.Lock] = {}
 message_webhook_profiles: dict[int, str] = {}
+message_character_webhook_objects: dict[int, dict[int, discord.Webhook]] = {}
+message_character_webhook_pools: dict[int, list[MessageWebhookPoolSlot]] = {}
+message_webhook_pool_state_path = registry.selections_path.parent / "message-webhook-pools.json"
+message_webhook_pool_state_lock = asyncio.Lock()
+message_webhook_pool_state_loaded = False
 
 
 async def send_response(
@@ -1269,6 +1287,202 @@ async def get_flat_webhook(
         return webhook
 
 
+async def load_message_webhook_pool_state() -> None:
+    global message_webhook_pool_state_loaded
+    if message_webhook_pool_state_loaded:
+        return
+    async with message_webhook_pool_state_lock:
+        if message_webhook_pool_state_loaded:
+            return
+        try:
+            raw = await asyncio.to_thread(message_webhook_pool_state_path.read_text, encoding="utf-8")
+            stored = json.loads(raw)
+        except FileNotFoundError:
+            stored = {}
+        except (OSError, json.JSONDecodeError):
+            stored = {}
+        if isinstance(stored, dict):
+            for channel_key, entries in stored.items():
+                try:
+                    channel_id = int(channel_key)
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(entries, list):
+                    continue
+                slots: list[MessageWebhookPoolSlot] = []
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    try:
+                        slot = MessageWebhookPoolSlot(
+                            slot_number=int(entry["slot_number"]),
+                            webhook_id=int(entry["webhook_id"]),
+                            character_key=str(entry.get("character_key", "")),
+                            avatar_hash=str(entry.get("avatar_hash", "")),
+                            last_used=float(entry.get("last_used", 0)),
+                        )
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    if 1 <= slot.slot_number <= MESSAGE_CHARACTER_WEBHOOK_POOL_SIZE:
+                        slots.append(slot)
+                message_character_webhook_pools[channel_id] = slots
+        message_webhook_pool_state_loaded = True
+
+
+async def save_message_webhook_pool_state() -> None:
+    async with message_webhook_pool_state_lock:
+        stored = {
+            str(channel_id): [
+                {
+                    "slot_number": slot.slot_number,
+                    "webhook_id": slot.webhook_id,
+                    "character_key": slot.character_key,
+                    "avatar_hash": slot.avatar_hash,
+                    "last_used": slot.last_used,
+                }
+                for slot in slots
+            ]
+            for channel_id, slots in message_character_webhook_pools.items()
+        }
+        serialized = json.dumps(stored, ensure_ascii=False, indent=2)
+        temporary_path = message_webhook_pool_state_path.with_suffix(".tmp")
+
+        def write_state() -> None:
+            temporary_path.write_text(serialized, encoding="utf-8")
+            os.replace(temporary_path, message_webhook_pool_state_path)
+
+        await asyncio.to_thread(write_state)
+
+
+async def get_channel_message_webhooks(
+    channel: discord.TextChannel | discord.ForumChannel | discord.VoiceChannel | discord.StageChannel,
+) -> dict[int, discord.Webhook]:
+    cached = message_character_webhook_objects.get(channel.id)
+    if cached is None:
+        fetched = await channel.webhooks()
+        cached = {webhook.id: webhook for webhook in fetched}
+        message_character_webhook_objects[channel.id] = cached
+    return cached
+
+
+async def get_character_pool_webhook(
+    channel: discord.TextChannel | discord.ForumChannel | discord.VoiceChannel | discord.StageChannel,
+    *,
+    character_value: str,
+    avatar: bytes,
+) -> tuple[discord.Webhook, MessageWebhookPoolSlot]:
+    await load_message_webhook_pool_state()
+    webhooks = await get_channel_message_webhooks(channel)
+    slots = message_character_webhook_pools.setdefault(channel.id, [])
+    valid_slots: list[MessageWebhookPoolSlot] = []
+    used_numbers: set[int] = set()
+    for slot in slots:
+        if slot.webhook_id in webhooks and slot.slot_number not in used_numbers:
+            valid_slots.append(slot)
+            used_numbers.add(slot.slot_number)
+
+    # Recover pool webhooks by their numbered names if the local state file was lost.
+    for webhook in webhooks.values():
+        if not webhook.name.startswith(MESSAGE_CHARACTER_WEBHOOK_PREFIX):
+            continue
+        suffix = webhook.name.removeprefix(MESSAGE_CHARACTER_WEBHOOK_PREFIX)
+        try:
+            slot_number = int(suffix)
+        except ValueError:
+            continue
+        if not 1 <= slot_number <= MESSAGE_CHARACTER_WEBHOOK_POOL_SIZE or slot_number in used_numbers:
+            continue
+        valid_slots.append(MessageWebhookPoolSlot(slot_number, webhook.id))
+        used_numbers.add(slot_number)
+    slots[:] = valid_slots
+
+    character_key = character_value.casefold()
+    avatar_hash = hashlib.sha256(avatar).hexdigest()
+    slot = next((item for item in slots if item.character_key == character_key), None)
+    if slot is not None:
+        webhook = webhooks[slot.webhook_id]
+        if slot.avatar_hash != avatar_hash or webhook.avatar is None:
+            webhook = await webhook.edit(avatar=avatar, reason="캐릭터 프로필 이미지 갱신")
+            webhooks[webhook.id] = webhook
+            slot.avatar_hash = avatar_hash
+        slot.last_used = time.time()
+        return webhook, slot
+
+    slot = next((item for item in slots if not item.character_key), None)
+    if slot is not None:
+        webhook = webhooks[slot.webhook_id]
+        webhook = await webhook.edit(
+            name=f"{MESSAGE_CHARACTER_WEBHOOK_PREFIX}{slot.slot_number:02d}",
+            avatar=avatar,
+            reason="캐릭터 웹훅 슬롯 배정",
+        )
+        webhooks[webhook.id] = webhook
+        slot.character_key = character_key
+        slot.avatar_hash = avatar_hash
+        slot.last_used = time.time()
+        return webhook, slot
+
+    free_slot_number = next(
+        (number for number in range(1, MESSAGE_CHARACTER_WEBHOOK_POOL_SIZE + 1) if number not in used_numbers),
+        None,
+    )
+    if free_slot_number is not None:
+        webhook_name = f"{MESSAGE_CHARACTER_WEBHOOK_PREFIX}{free_slot_number:02d}"
+        webhook = await channel.create_webhook(
+            name=webhook_name,
+            avatar=avatar,
+            reason="등록 캐릭터 메시지용 웹훅 풀",
+        )
+        webhooks[webhook.id] = webhook
+        slot = MessageWebhookPoolSlot(
+            free_slot_number, webhook.id, character_key, avatar_hash, time.time()
+        )
+        slots.append(slot)
+        return webhook, slot
+
+    slot = min(slots, key=lambda item: item.last_used)
+    webhook = webhooks[slot.webhook_id]
+    webhook_name = f"{MESSAGE_CHARACTER_WEBHOOK_PREFIX}{slot.slot_number:02d}"
+    webhook = await webhook.edit(
+        name=webhook_name,
+        avatar=avatar,
+        reason="오래 사용하지 않은 캐릭터 웹훅 재사용",
+    )
+    webhooks[webhook.id] = webhook
+    slot.character_key = character_key
+    slot.avatar_hash = avatar_hash
+    slot.last_used = time.time()
+    return webhook, slot
+
+
+async def get_shared_message_webhook(
+    channel: discord.TextChannel | discord.ForumChannel | discord.VoiceChannel | discord.StageChannel,
+    *,
+    character_value: str,
+    avatar: bytes,
+) -> discord.Webhook:
+    profile_key = f"{character_value}|{hashlib.sha256(avatar).hexdigest()}"
+    webhook = message_webhooks.get(channel.id)
+    if webhook is None:
+        webhooks = await channel.webhooks()
+        webhook = next((item for item in webhooks if item.name == MESSAGE_WEBHOOK_NAME), None)
+        if webhook is None:
+            webhook = await channel.create_webhook(
+                name=MESSAGE_WEBHOOK_NAME,
+                avatar=avatar,
+                reason="NPC 메시지 및 캐릭터 웹훅 풀 예비용",
+            )
+        else:
+            webhook = await webhook.edit(avatar=avatar, reason="캐릭터 메시지 프로필 설정")
+        message_webhooks[channel.id] = webhook
+        message_webhook_profiles[channel.id] = profile_key
+    elif message_webhook_profiles.get(channel.id) != profile_key:
+        webhook = await webhook.edit(avatar=avatar, reason="NPC 캐릭터 프로필 변경")
+        message_webhooks[channel.id] = webhook
+        message_webhook_profiles[channel.id] = profile_key
+    return webhook
+
+
 async def send_character_message_webhook(
     channel: discord.TextChannel | discord.ForumChannel | discord.VoiceChannel | discord.StageChannel,
     *,
@@ -1277,28 +1491,27 @@ async def send_character_message_webhook(
     character_name: str,
     avatar: bytes,
     bubble: bytes,
+    registered_character: bool,
 ) -> None:
     lock = message_webhook_locks.setdefault(channel.id, asyncio.Lock())
     async with lock:
-        profile_key = f"{character_value}|{hashlib.sha256(avatar).hexdigest()}"
-        webhook = message_webhooks.get(channel.id)
-        if webhook is None:
-            webhooks = await channel.webhooks()
-            webhook = next((item for item in webhooks if item.name == MESSAGE_WEBHOOK_NAME), None)
-            if webhook is None:
-                webhook = await channel.create_webhook(
-                    name=MESSAGE_WEBHOOK_NAME,
-                    avatar=avatar,
-                    reason="캐릭터 메시지 말풍선 표시",
+        slot: MessageWebhookPoolSlot | None = None
+        if registered_character:
+            try:
+                webhook, slot = await get_character_pool_webhook(
+                    channel, character_value=character_value, avatar=avatar
                 )
-            else:
-                webhook = await webhook.edit(avatar=avatar, reason="캐릭터 메시지 프로필 설정")
-            message_webhooks[channel.id] = webhook
-            message_webhook_profiles[channel.id] = profile_key
-        elif message_webhook_profiles.get(channel.id) != profile_key:
-            webhook = await webhook.edit(avatar=avatar, reason="캐릭터 메시지 프로필 변경")
-            message_webhooks[channel.id] = webhook
-            message_webhook_profiles[channel.id] = profile_key
+            except discord.HTTPException as exc:
+                if exc.code != 30007:
+                    raise
+                print(f"Character webhook pool unavailable ({type(exc).__name__}); using the shared webhook.")
+                webhook = await get_shared_message_webhook(
+                    channel, character_value=character_value, avatar=avatar
+                )
+        else:
+            webhook = await get_shared_message_webhook(
+                channel, character_value=character_value, avatar=avatar
+            )
 
         options: dict[str, Any] = {"username": character_name[:80], "wait": True}
         if webhook.avatar is not None:
@@ -1309,6 +1522,11 @@ async def send_character_message_webhook(
             file=discord.File(io.BytesIO(bubble), filename="character-message.png"),
             **options,
         )
+        if slot is not None:
+            try:
+                await save_message_webhook_pool_state()
+            except OSError as exc:
+                print(f"Character webhook pool state save failed ({type(exc).__name__}).")
 
 
 async def send_flat_response(
@@ -7025,6 +7243,7 @@ async def messenger_message(
             character_name=character_name,
             avatar=avatar_png,
             bubble=bubble_png,
+            registered_character=registered_reference is not None,
         )
         if registered_reference is not None:
             registry.schedule_character_avatar_refresh(registered_reference)

@@ -2131,16 +2131,16 @@ def render_messenger_avatar_png(character_value: str, character_name: str) -> by
     return output.getvalue()
 
 
-def render_messenger_message_png(character_value: str, message: str, timestamp: str) -> bytes | None:
+def render_messenger_message_png(character_value: str, message: str) -> bytes | None:
     if Image is None or ImageDraw is None or ImageFont is None or resolve_combat_font_path() is None:
         return None
 
-    bubble_left = 6
-    max_text_width = 360
-    text_font = combat_image_font(16)
-    time_font = combat_image_font(12)
+    render_scale = 3
+    bubble_left = 6 * render_scale
+    max_text_width = 360 * render_scale
+    text_font = combat_image_font(16 * render_scale)
     measure = ImageDraw.Draw(Image.new("RGB", (1, 1)))
-    padding_x, padding_y = 12, 8
+    padding_x, padding_y = 12 * render_scale, 8 * render_scale
 
     lines: list[str] = []
     for paragraph in message.splitlines() or [""]:
@@ -2157,30 +2157,32 @@ def render_messenger_message_png(character_value: str, message: str, timestamp: 
         lines.append(line)
 
     longest_line = max((measure.textlength(line, font=text_font) for line in lines), default=0)
-    bubble_width = max(70, min(max_text_width + padding_x * 2, math.ceil(longest_line + padding_x * 2)))
+    bubble_width = max(70 * render_scale, min(max_text_width + padding_x * 2,
+                                                math.ceil(longest_line + padding_x * 2)))
     bubble_right = bubble_left + bubble_width
-    bubble_top = 2
+    bubble_top = 2 * render_scale
     message_text = "\n".join(lines)
-    text_bbox = measure.multiline_textbbox((0, 0), message_text, font=text_font, spacing=3)
+    text_bbox = measure.multiline_textbbox((0, 0), message_text, font=text_font, spacing=3 * render_scale)
     text_height = text_bbox[3] - text_bbox[1]
-    bubble_height = max(34, math.ceil(text_height + padding_y * 2))
+    bubble_height = max(34 * render_scale, math.ceil(text_height + padding_y * 2))
     text_y = bubble_top + round((bubble_height - text_height) / 2) - text_bbox[1]
-    width = bubble_right + 6
-    height = bubble_top + bubble_height + 18
+    width = bubble_right + 6 * render_scale
+    height = bubble_top + bubble_height + 6 * render_scale
     text_color = "#30302d"
     image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(image)
 
     bubble_color = messenger_bubble_color(character_value)
     draw.rounded_rectangle((bubble_left, bubble_top, bubble_right, bubble_top + bubble_height),
-                           radius=16, fill=bubble_color)
-    tail_center = bubble_top + min(17, bubble_height // 2)
-    draw.polygon(((bubble_left + 1, tail_center - 4), (bubble_left - 5, tail_center),
-                  (bubble_left + 1, tail_center + 4)), fill=bubble_color)
+                           radius=16 * render_scale, fill=bubble_color)
+    tail_center = bubble_top + min(17 * render_scale, bubble_height // 2)
+    draw.polygon(((bubble_left + render_scale, tail_center - 4 * render_scale),
+                  (bubble_left - 5 * render_scale, tail_center),
+                  (bubble_left + render_scale, tail_center + 4 * render_scale)), fill=bubble_color)
     draw.multiline_text((bubble_left + padding_x, text_y), message_text,
-                        font=text_font, fill=text_color, spacing=3)
-    draw.text((bubble_right, bubble_top + bubble_height + 4), timestamp, font=time_font,
-              fill="#a9b2ae", anchor="ra")
+                        font=text_font, fill=text_color, spacing=3 * render_scale)
+    image = image.resize((math.ceil(width / render_scale), math.ceil(height / render_scale)),
+                         resample=Image.Resampling.LANCZOS)
 
     output = io.BytesIO()
     image.save(output, format="PNG", optimize=True)
@@ -6749,13 +6751,9 @@ async def messenger_message(
             await interaction.edit_original_response(content="시트에서 캐릭터를 찾지 못했어요. `/캐릭터등록`을 확인해 주세요!")
             return
         _sheet_id, character_name = resolved
-        message_time = interaction.created_at.astimezone(timezone(timedelta(hours=9)))
-        period = "오전" if message_time.hour < 12 else "오후"
-        hour = message_time.hour % 12 or 12
-        timestamp = f"{period} {hour}:{message_time.minute:02d}"
         avatar_png, bubble_png = await asyncio.gather(
             asyncio.to_thread(render_messenger_avatar_png, selected, character_name),
-            asyncio.to_thread(render_messenger_message_png, selected, message, timestamp),
+            asyncio.to_thread(render_messenger_message_png, selected, message),
         )
         if avatar_png is None or bubble_png is None:
             font_path = resolve_combat_font_path()

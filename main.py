@@ -7,10 +7,13 @@ import io
 import json
 import math
 import os
+import posixpath
 import random
 import re
 import subprocess
 import time
+import zipfile
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field, replace
 from datetime import timedelta, timezone
 from decimal import Decimal, DivisionByZero, InvalidOperation
@@ -73,6 +76,7 @@ PRECONFIGURED_SPREADSHEETS = [
 ]
 EXCLUDED_TABS = {"가나다순 정렬 백지시트", "공지"}
 CHARACTERISTIC_NAMES = {"근력", "민첩", "정신", "건강", "외모", "교육", "크기", "지능", "행운", "이성"}
+XLSX_RELATIONSHIP_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 
 SKILL_BASE_VALUES = {
     "관찰력": 25, "듣기": 20, "은밀행동": 20, "심리학": 10,
@@ -290,6 +294,127 @@ class CachedSkillData:
     magic_points: int | None = None
 
 
+def _xlsx_local_name(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _xlsx_resolve_target(base_path: str, target: str) -> str:
+    if target.startswith("/"):
+        return posixpath.normpath(target.lstrip("/"))
+    return posixpath.normpath(posixpath.join(posixpath.dirname(base_path), target))
+
+
+def _xlsx_relationships(archive: zipfile.ZipFile, path: str) -> dict[str, str]:
+    try:
+        root = ET.fromstring(archive.read(path))
+    except KeyError:
+        return {}
+    return {
+        relationship.attrib["Id"]: relationship.attrib["Target"]
+        for relationship in root.iter()
+        if _xlsx_local_name(relationship.tag) == "Relationship"
+        and "Id" in relationship.attrib and "Target" in relationship.attrib
+    }
+
+
+def _normalize_sheet_avatar(data: bytes) -> bytes | None:
+    if Image is None:
+        return None
+    try:
+        with Image.open(io.BytesIO(data)) as source:
+            avatar = source.convert("RGBA")
+            resampling = getattr(Image, "Resampling", Image).LANCZOS
+            avatar.thumbnail((256, 256), resampling)
+            output = io.BytesIO()
+            avatar.save(output, format="PNG", optimize=False)
+            return output.getvalue()
+    except (OSError, ValueError):
+        return None
+
+
+def extract_spreadsheet_avatar_images(workbook: bytes, target_sheet_names: set[str] | None = None) -> dict[str, bytes]:
+    """Return one top-left embedded image per requested worksheet, resized for webhook avatars."""
+    images: dict[str, bytes] = {}
+    wanted = {name.casefold() for name in target_sheet_names} if target_sheet_names is not None else None
+    with zipfile.ZipFile(io.BytesIO(workbook)) as archive:
+        workbook_path = "xl/workbook.xml"
+        workbook_root = ET.fromstring(archive.read(workbook_path))
+        workbook_relationships = _xlsx_relationships(archive, "xl/_rels/workbook.xml.rels")
+        sheet_paths: list[tuple[str, str]] = []
+        for sheet in workbook_root.iter():
+            if _xlsx_local_name(sheet.tag) != "sheet":
+                continue
+            relation_id = sheet.attrib.get(f"{{{XLSX_RELATIONSHIP_NS}}}id")
+            target = workbook_relationships.get(relation_id or "")
+            if target and sheet.attrib.get("name"):
+                sheet_paths.append((sheet.attrib["name"], _xlsx_resolve_target(workbook_path, target)))
+
+        for sheet_name, worksheet_path in sheet_paths:
+            if wanted is not None and sheet_name.casefold() not in wanted:
+                continue
+            worksheet_relationships_path = posixpath.join(
+                posixpath.dirname(worksheet_path), "_rels", posixpath.basename(worksheet_path) + ".rels"
+            )
+            worksheet_relationships = _xlsx_relationships(archive, worksheet_relationships_path)
+            if not worksheet_relationships:
+                continue
+            try:
+                worksheet_root = ET.fromstring(archive.read(worksheet_path))
+            except KeyError:
+                continue
+            drawing_relation_id = next(
+                (node.attrib.get(f"{{{XLSX_RELATIONSHIP_NS}}}id") for node in worksheet_root.iter()
+                 if _xlsx_local_name(node.tag) == "drawing"),
+                None,
+            )
+            drawing_target = worksheet_relationships.get(drawing_relation_id or "")
+            if not drawing_target:
+                continue
+            drawing_path = _xlsx_resolve_target(worksheet_path, drawing_target)
+            drawing_relationships_path = posixpath.join(
+                posixpath.dirname(drawing_path), "_rels", posixpath.basename(drawing_path) + ".rels"
+            )
+            drawing_relationships = _xlsx_relationships(archive, drawing_relationships_path)
+            if not drawing_relationships:
+                continue
+            try:
+                drawing_root = ET.fromstring(archive.read(drawing_path))
+            except KeyError:
+                continue
+
+            candidates: list[tuple[int, int, str]] = []
+            for anchor in drawing_root:
+                start = next((child for child in anchor if _xlsx_local_name(child.tag) == "from"), None)
+                if start is None:
+                    row = column = 0
+                else:
+                    row = column = 0
+                    for coordinate in start:
+                        coordinate_name = _xlsx_local_name(coordinate.tag)
+                        if coordinate_name == "row":
+                            row = int(coordinate.text or "0")
+                        elif coordinate_name == "col":
+                            column = int(coordinate.text or "0")
+                embed_id = next(
+                    (node.attrib.get(f"{{{XLSX_RELATIONSHIP_NS}}}embed") for node in anchor.iter()
+                     if _xlsx_local_name(node.tag) == "blip"),
+                    None,
+                )
+                if embed_id and embed_id in drawing_relationships:
+                    candidates.append((row, column, drawing_relationships[embed_id]))
+            if not candidates:
+                continue
+            _row, _column, image_target = min(candidates, key=lambda item: (item[0], item[1]))
+            media_path = _xlsx_resolve_target(drawing_path, image_target)
+            try:
+                avatar = _normalize_sheet_avatar(archive.read(media_path))
+            except KeyError:
+                continue
+            if avatar is not None:
+                images[sheet_name] = avatar
+    return images
+
+
 class SheetRegistry:
     def __init__(self) -> None:
         self.api_key = os.getenv(GOOGLE_API_KEY_VARIABLE, "").strip()
@@ -302,8 +427,19 @@ class SheetRegistry:
         self._configured_sheets: list[RegisteredSpreadsheet] | None = None
         self._skill_cache: dict[str, CachedSkillData] = {}
         self._skill_locks: dict[str, asyncio.Lock] = {}
+        self.avatar_cache_dir = data_dir / "character-avatars"
+        self.avatar_cache_dir.mkdir(parents=True, exist_ok=True)
+        self._character_avatar_cache: dict[str, bytes] = {}
+        self._avatar_refresh_locks: dict[str, asyncio.Lock] = {}
+        self._avatar_refresh_tasks: dict[str, asyncio.Task[None]] = {}
+        self._avatar_refresh_pending: dict[str, set[str]] = {}
 
     async def close(self) -> None:
+        refresh_tasks = [task for task in self._avatar_refresh_tasks.values() if not task.done()]
+        for task in refresh_tasks:
+            task.cancel()
+        if refresh_tasks:
+            await asyncio.gather(*refresh_tasks, return_exceptions=True)
         if self._session and not self._session.closed:
             await self._session.close()
 
@@ -428,6 +564,82 @@ class SheetRegistry:
             current = selections.get(str(user_id), [])
             selections[str(user_id)] = list(dict.fromkeys(current + selected))
             await self._write_character_selections(selections)
+        for value in selected:
+            self.schedule_character_avatar_refresh(value)
+
+    @staticmethod
+    def _avatar_cache_key(character_reference: str) -> str:
+        return hashlib.sha256(character_reference.casefold().encode("utf-8")).hexdigest()
+
+    def get_character_avatar(self, character_reference: str | None) -> bytes | None:
+        if not character_reference:
+            return None
+        return self._character_avatar_cache.get(character_reference.casefold())
+
+    async def load_character_avatar_cache(self) -> None:
+        selections = await self._read_character_selections()
+        references = {value for selected in selections.values() for value in selected}
+        for reference in references:
+            path = self.avatar_cache_dir / f"{self._avatar_cache_key(reference)}.png"
+            try:
+                avatar = await asyncio.to_thread(path.read_bytes)
+            except OSError:
+                continue
+            self._character_avatar_cache[reference.casefold()] = avatar
+
+    def schedule_character_avatar_refresh(self, character_reference: str) -> None:
+        spreadsheet_id, separator, tab = character_reference.partition("|")
+        if not separator or not spreadsheet_id:
+            return
+        self._avatar_refresh_pending.setdefault(spreadsheet_id, set()).add(tab)
+        task = self._avatar_refresh_tasks.get(spreadsheet_id)
+        if task is not None and not task.done():
+            return
+        self._avatar_refresh_tasks[spreadsheet_id] = asyncio.create_task(
+            self._refresh_queued_character_avatars(spreadsheet_id)
+        )
+
+    async def refresh_registered_character_avatars(self) -> None:
+        selections = await self._read_character_selections()
+        references = {
+            value
+            for selected in selections.values()
+            for value in selected
+            if "|" in value
+        }
+        for reference in references:
+            self.schedule_character_avatar_refresh(reference)
+
+    async def _refresh_queued_character_avatars(self, spreadsheet_id: str) -> None:
+        try:
+            while self._avatar_refresh_pending.get(spreadsheet_id):
+                tabs = self._avatar_refresh_pending[spreadsheet_id].copy()
+                self._avatar_refresh_pending[spreadsheet_id].clear()
+                await self._refresh_character_avatars(spreadsheet_id, tabs)
+        finally:
+            self._avatar_refresh_tasks.pop(spreadsheet_id, None)
+
+    async def _refresh_character_avatars(self, spreadsheet_id: str, tabs: set[str]) -> None:
+        lock = self._avatar_refresh_locks.setdefault(spreadsheet_id, asyncio.Lock())
+        async with lock:
+            try:
+                session = await self._get_session()
+                url = f"https://docs.google.com/spreadsheets/d/{quote(spreadsheet_id, safe='')}/export?format=xlsx"
+                async with session.get(url, headers={"Cache-Control": "no-cache"}) as response:
+                    response.raise_for_status()
+                    workbook = await response.read()
+                extracted = await asyncio.to_thread(extract_spreadsheet_avatar_images, workbook, tabs)
+                for tab, avatar in extracted.items():
+                    reference = f"{spreadsheet_id}|{tab}"
+                    path = self.avatar_cache_dir / f"{self._avatar_cache_key(reference)}.png"
+                    try:
+                        await asyncio.to_thread(path.write_bytes, avatar)
+                    except OSError as exc:
+                        print(f"Character avatar cache write failed ({type(exc).__name__}).")
+                        continue
+                    self._character_avatar_cache[reference.casefold()] = avatar
+            except Exception as exc:
+                print(f"Character avatar refresh failed ({type(exc).__name__}).")
 
     async def _read_character_selections(self) -> dict[str, list[str]]:
         if not self.selections_path.exists():
@@ -1068,6 +1280,7 @@ async def send_character_message_webhook(
 ) -> None:
     lock = message_webhook_locks.setdefault(channel.id, asyncio.Lock())
     async with lock:
+        profile_key = f"{character_value}|{hashlib.sha256(avatar).hexdigest()}"
         webhook = message_webhooks.get(channel.id)
         if webhook is None:
             webhooks = await channel.webhooks()
@@ -1081,11 +1294,11 @@ async def send_character_message_webhook(
             else:
                 webhook = await webhook.edit(avatar=avatar, reason="캐릭터 메시지 프로필 설정")
             message_webhooks[channel.id] = webhook
-            message_webhook_profiles[channel.id] = character_value
-        elif message_webhook_profiles.get(channel.id) != character_value:
+            message_webhook_profiles[channel.id] = profile_key
+        elif message_webhook_profiles.get(channel.id) != profile_key:
             webhook = await webhook.edit(avatar=avatar, reason="캐릭터 메시지 프로필 변경")
             message_webhooks[channel.id] = webhook
-            message_webhook_profiles[channel.id] = character_value
+            message_webhook_profiles[channel.id] = profile_key
 
         options: dict[str, Any] = {"username": character_name[:80], "wait": True}
         if webhook.avatar is not None:
@@ -6759,6 +6972,7 @@ async def messenger_message(
     await interaction.response.defer(thinking=True, ephemeral=True)
     try:
         selected = None
+        registered_reference = None
         character_name = entered_character
         if " | " in entered_character:
             try:
@@ -6773,9 +6987,16 @@ async def messenger_message(
                     await interaction.edit_original_response(content="등록된 캐릭터를 시트에서 찾지 못했어요. 이름을 직접 입력해 주세요.")
                     return
                 _sheet_id, character_name = resolved
+                registered_reference = f"{_sheet_id}|{character_name}"
         character_value = selected or entered_character
+        avatar_png = registry.get_character_avatar(registered_reference)
+        avatar_task = (
+            asyncio.sleep(0, result=avatar_png)
+            if avatar_png is not None
+            else asyncio.to_thread(render_messenger_avatar_png, character_value, character_name)
+        )
         avatar_png, bubble_png = await asyncio.gather(
-            asyncio.to_thread(render_messenger_avatar_png, character_value, character_name),
+            avatar_task,
             asyncio.to_thread(render_messenger_message_png, character_value, message),
         )
         if avatar_png is None or bubble_png is None:
@@ -6805,6 +7026,8 @@ async def messenger_message(
             avatar=avatar_png,
             bubble=bubble_png,
         )
+        if registered_reference is not None:
+            registry.schedule_character_avatar_refresh(registered_reference)
         try:
             await interaction.delete_original_response()
         except discord.HTTPException as exc:
@@ -7160,6 +7383,8 @@ async def on_ready() -> None:
     try:
         sheets = await registry.get_available_sheets()
         print(f"Loaded {len(sheets)} TRPG spreadsheets.")
+        await registry.load_character_avatar_cache()
+        await registry.refresh_registered_character_avatars()
     except Exception as exc:
         print(f"TRPG spreadsheet preload failed ({type(exc).__name__}): {exc}")
     for guild in bot.guilds:

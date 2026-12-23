@@ -104,6 +104,7 @@ CHEER_MESSAGES = [
 ]
 FLAT_WEBHOOK_NAME = "rere-flat-output"
 FLAT_DISPLAY_NAME = "플랫"
+MESSAGE_WEBHOOK_NAME = "rere-character-message-output"
 FLAT_CHEER_MESSAGES = [
     "잠시 레레 선배가 바빠서 제가 대신 전해드립니다. 서두르지 말고, 할 수 있는 것부터 천천히 해나가면 괜찮습니다.",
     "잠시 레레 선배가 바빠서 제가 대신 전해드립니다. 오늘은 작은 일 하나만 해내도 충분합니다. 차근차근 해보시죠.",
@@ -1014,6 +1015,9 @@ bot = commands.Bot(command_prefix=commands.when_mentioned, intents=intents)
 synced_guilds: set[int] = set()
 flat_webhooks: dict[int, discord.Webhook] = {}
 flat_webhook_locks: dict[int, asyncio.Lock] = {}
+message_webhooks: dict[int, discord.Webhook] = {}
+message_webhook_locks: dict[int, asyncio.Lock] = {}
+message_webhook_profiles: dict[int, str] = {}
 
 
 async def send_response(
@@ -1051,6 +1055,47 @@ async def get_flat_webhook(
             )
         flat_webhooks[channel.id] = webhook
         return webhook
+
+
+async def send_character_message_webhook(
+    channel: discord.TextChannel | discord.ForumChannel | discord.VoiceChannel | discord.StageChannel,
+    *,
+    thread: discord.Thread | None,
+    character_value: str,
+    character_name: str,
+    avatar: bytes,
+    bubble: bytes,
+) -> None:
+    lock = message_webhook_locks.setdefault(channel.id, asyncio.Lock())
+    async with lock:
+        webhook = message_webhooks.get(channel.id)
+        if webhook is None:
+            webhooks = await channel.webhooks()
+            webhook = next((item for item in webhooks if item.name == MESSAGE_WEBHOOK_NAME), None)
+            if webhook is None:
+                webhook = await channel.create_webhook(
+                    name=MESSAGE_WEBHOOK_NAME,
+                    avatar=avatar,
+                    reason="캐릭터 메시지 말풍선 표시",
+                )
+            else:
+                webhook = await webhook.edit(avatar=avatar, reason="캐릭터 메시지 프로필 설정")
+            message_webhooks[channel.id] = webhook
+            message_webhook_profiles[channel.id] = character_value
+        elif message_webhook_profiles.get(channel.id) != character_value:
+            webhook = await webhook.edit(avatar=avatar, reason="캐릭터 메시지 프로필 변경")
+            message_webhooks[channel.id] = webhook
+            message_webhook_profiles[channel.id] = character_value
+
+        options: dict[str, Any] = {"username": character_name[:80], "wait": True}
+        if webhook.avatar is not None:
+            options["avatar_url"] = webhook.avatar.url
+        if thread is not None:
+            options["thread"] = thread
+        await webhook.send(
+            file=discord.File(io.BytesIO(bubble), filename="character-message.png"),
+            **options,
+        )
 
 
 async def send_flat_response(
@@ -2071,35 +2116,39 @@ def messenger_bubble_color(character_value: str) -> tuple[int, int, int]:
     return tuple(round(base * 0.90 + channel * 0.10) for base, channel in zip(ivory, avatar_color))
 
 
-def render_messenger_message_png(
-    character_value: str,
-    character_name: str,
-    message: str,
-    timestamp: str,
-) -> bytes | None:
+def render_messenger_avatar_png(character_value: str, character_name: str) -> bytes | None:
     if Image is None or ImageDraw is None or ImageFont is None or resolve_combat_font_path() is None:
         return None
 
-    width = 760
-    margin = 30
-    avatar_size = 58
-    bubble_left = 105
-    bubble_right = width - margin
+    image = Image.new("RGBA", (128, 128), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    draw.ellipse((0, 0, 127, 127), fill=messenger_avatar_color(character_value))
+    draw.text((64, 64), character_name[:1] or "?", font=combat_image_font(76), fill="#ffffff",
+              anchor="mm", stroke_width=2, stroke_fill="#4a4a4a")
+    output = io.BytesIO()
+    image.save(output, format="PNG", optimize=True)
+    return output.getvalue()
+
+
+def render_messenger_message_png(character_value: str, message: str, timestamp: str) -> bytes | None:
+    if Image is None or ImageDraw is None or ImageFont is None or resolve_combat_font_path() is None:
+        return None
+
+    bubble_left = 8
+    max_text_width = 620
     text_font = combat_image_font(25)
     time_font = combat_image_font(14)
     measure = ImageDraw.Draw(Image.new("RGB", (1, 1)))
-    name_size = 21
-    while name_size > 14 and measure.textlength(character_name, font=combat_image_font(name_size)) > bubble_right - bubble_left:
-        name_size -= 1
-    name_font = combat_image_font(name_size)
     padding_x, padding_y = 22, 17
-    text_width = bubble_right - bubble_left - padding_x * 2
 
     lines: list[str] = []
     for paragraph in message.splitlines() or [""]:
+        if not paragraph:
+            lines.append("")
+            continue
         line = ""
         for char in paragraph:
-            if line and measure.textlength(line + char, font=text_font) > text_width:
+            if line and measure.textlength(line + char, font=text_font) > max_text_width:
                 lines.append(line)
                 line = char
             else:
@@ -2107,20 +2156,18 @@ def render_messenger_message_png(
         lines.append(line)
 
     line_height = 36
-    bubble_top = 80
+    longest_line = max((measure.textlength(line, font=text_font) for line in lines), default=0)
+    bubble_width = max(100, min(max_text_width + padding_x * 2, math.ceil(longest_line + padding_x * 2)))
+    bubble_right = bubble_left + bubble_width
+    bubble_top = 2
     bubble_height = padding_y * 2 + max(1, len(lines)) * line_height
-    height = bubble_top + bubble_height + 40
+    width = bubble_right + 8
+    height = bubble_top + bubble_height + 28
     text_color = "#30302d"
     image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(image)
 
-    avatar_x, avatar_y = margin, 11
-    avatar_color = messenger_avatar_color(character_value)
     bubble_color = messenger_bubble_color(character_value)
-    draw.ellipse((avatar_x, avatar_y, avatar_x + avatar_size, avatar_y + avatar_size), fill=avatar_color)
-    draw.text((avatar_x + avatar_size / 2, avatar_y + avatar_size / 2), character_name[:1] or "?",
-              font=combat_image_font(28), fill="#55514a", anchor="mm")
-    draw.text((bubble_left, 39), character_name, font=name_font, fill="#edf2ef", anchor="lm")
     draw.rounded_rectangle((bubble_left, bubble_top, bubble_right, bubble_top + bubble_height),
                            radius=22, fill=bubble_color)
     draw.polygon(((bubble_left + 1, bubble_top + 19), (bubble_left - 5, bubble_top + 24),
@@ -6668,6 +6715,7 @@ async def send_observation_rest(interaction: discord.Interaction, sheet_id: str,
 
 
 @bot.tree.command(name="메시지", description="캐릭터의 말을 메신저 말풍선으로 보여드려요!")
+@app_commands.guild_only()
 @app_commands.rename(character="캐릭터", text="대사")
 @app_commands.autocomplete(character=character_autocomplete)
 @app_commands.describe(character="등록한 캐릭터를 골라 주세요", text="말풍선에 넣을 대사")
@@ -6684,33 +6732,53 @@ async def messenger_message(
         await send_response(interaction, "메시지는 700자까지 입력할 수 있어요.", ephemeral=True)
         return
 
-    await interaction.response.defer(thinking=True)
+    await interaction.response.defer(thinking=True, ephemeral=True)
     try:
         choices = await registry.get_character_choices_for_user(interaction.user.id)
         selected = next((value for value, _ in choices if value.casefold() == character.casefold()), None)
         if selected is None:
-            await interaction.followup.send("등록한 캐릭터를 골라 주세요. `/캐릭터등록`에서 먼저 등록할 수 있어요.", ephemeral=True)
+            await interaction.edit_original_response(content="등록한 캐릭터를 골라 주세요. `/캐릭터등록`에서 먼저 등록할 수 있어요.")
             return
         resolved = await registry.resolve_character_reference(selected)
         if resolved is None:
-            await interaction.followup.send("시트에서 캐릭터를 찾지 못했어요. `/캐릭터등록`을 확인해 주세요!", ephemeral=True)
+            await interaction.edit_original_response(content="시트에서 캐릭터를 찾지 못했어요. `/캐릭터등록`을 확인해 주세요!")
             return
         _sheet_id, character_name = resolved
         message_time = interaction.created_at.astimezone(timezone(timedelta(hours=9)))
         period = "오전" if message_time.hour < 12 else "오후"
         hour = message_time.hour % 12 or 12
         timestamp = f"{period} {hour}:{message_time.minute:02d}"
-        png = await asyncio.to_thread(render_messenger_message_png, selected, character_name, message, timestamp)
-        if png is None:
-            quoted = "\n".join(f"> {line}" for line in message.splitlines())
-            await interaction.followup.send(f"**{character_name}**\n{quoted}")
+        avatar_png, bubble_png = await asyncio.gather(
+            asyncio.to_thread(render_messenger_avatar_png, selected, character_name),
+            asyncio.to_thread(render_messenger_message_png, selected, message, timestamp),
+        )
+        if avatar_png is None or bubble_png is None:
+            await interaction.edit_original_response(content="말풍선 이미지를 만들 수 없어요. 서버의 한글 폰트 설정을 확인해 주세요.")
             return
-        await interaction.followup.send(file=discord.File(io.BytesIO(png), filename="message-bubble.png"))
+        channel = interaction.channel
+        thread = channel if isinstance(channel, discord.Thread) else None
+        if thread is not None:
+            channel = thread.parent or await bot.fetch_channel(thread.parent_id)
+        if not isinstance(channel, (discord.TextChannel, discord.ForumChannel, discord.VoiceChannel, discord.StageChannel)):
+            await interaction.edit_original_response(content="이 채널에서는 캐릭터 웹훅 메시지를 보낼 수 없어요.")
+            return
+        await send_character_message_webhook(
+            channel,
+            thread=thread,
+            character_value=selected,
+            character_name=character_name,
+            avatar=avatar_png,
+            bubble=bubble_png,
+        )
+        try:
+            await interaction.delete_original_response()
+        except discord.HTTPException as exc:
+            print(f"Messenger interaction cleanup failed ({type(exc).__name__}).")
     except SheetError as exc:
-        await interaction.followup.send(str(exc), ephemeral=True)
+        await interaction.edit_original_response(content=str(exc))
     except Exception as exc:
         print(f"Messenger message render failed ({type(exc).__name__}).")
-        await interaction.followup.send("메시지 말풍선을 만들지 못했어요. 잠시 후 다시 시도해 주세요!", ephemeral=True)
+        await interaction.edit_original_response(content="메시지를 보내지 못했어요. 이 채널의 웹훅 권한을 확인해 주세요!")
 
 
 @bot.tree.command(name="관찰", description="캐릭터들이 무엇을 하고 있는지 살펴보고 올게요!")

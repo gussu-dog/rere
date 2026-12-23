@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import colorsys
+import hashlib
 import io
 import json
 import math
@@ -2053,6 +2055,72 @@ def combat_image_font(size: int) -> Any:
                 font = ImageFont.load_default()
         _COMBAT_FONT_CACHE[size] = font
     return _COMBAT_FONT_CACHE[size]
+
+
+def messenger_avatar_color(character_value: str) -> tuple[int, int, int]:
+    digest = hashlib.sha256(character_value.casefold().encode("utf-8")).digest()
+    hue = int.from_bytes(digest[:2], "big") / 65536
+    red, green, blue = colorsys.hsv_to_rgb(hue, 0.55, 0.82)
+    return round(red * 255), round(green * 255), round(blue * 255)
+
+
+def render_messenger_message_png(character_value: str, character_name: str, message: str, style: str) -> bytes | None:
+    if Image is None or ImageDraw is None or ImageFont is None or resolve_combat_font_path() is None:
+        return None
+
+    width = 760
+    margin = 30
+    avatar_size = 58
+    bubble_left = 105
+    bubble_right = width - margin
+    text_font = combat_image_font(25)
+    name_font = combat_image_font(21)
+    time_font = combat_image_font(14)
+    measure = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+    padding_x, padding_y = 22, 17
+    text_width = bubble_right - bubble_left - padding_x * 2
+
+    lines: list[str] = []
+    for paragraph in message.splitlines() or [""]:
+        line = ""
+        for char in paragraph:
+            if line and measure.textlength(line + char, font=text_font) > text_width:
+                lines.append(line)
+                line = char
+            else:
+                line += char
+        lines.append(line)
+
+    line_height = 36
+    bubble_top = 80
+    bubble_height = padding_y * 2 + max(1, len(lines)) * line_height
+    height = bubble_top + bubble_height + 40
+    palette = {
+        "kakao": ("#f1f1f1", "#fee500", "#222222"),
+        "imessage": ("#f4f4f8", "#0a84ff", "#ffffff"),
+    }
+    background, bubble, text_color = palette.get(style, palette["kakao"])
+    image = Image.new("RGB", (width, height), background)
+    draw = ImageDraw.Draw(image)
+
+    avatar_x, avatar_y = margin, 11
+    avatar_color = messenger_avatar_color(character_value)
+    draw.ellipse((avatar_x, avatar_y, avatar_x + avatar_size, avatar_y + avatar_size), fill=avatar_color)
+    draw.text((avatar_x + avatar_size / 2, avatar_y + avatar_size / 2), character_name[:1] or "?",
+              font=combat_image_font(28), fill="#ffffff", anchor="mm")
+    draw.text((bubble_left, 39), character_name, font=name_font, fill="#353940", anchor="lm")
+    draw.rounded_rectangle((bubble_left, bubble_top, bubble_right, bubble_top + bubble_height),
+                           radius=22, fill=bubble)
+    draw.polygon(((bubble_left + 1, bubble_top + 18), (bubble_left - 10, bubble_top + 26),
+                  (bubble_left + 1, bubble_top + 34)), fill=bubble)
+    draw.multiline_text((bubble_left + padding_x, bubble_top + padding_y), "\n".join(lines),
+                        font=text_font, fill=text_color, spacing=8)
+    draw.text((bubble_right, bubble_top + bubble_height + 7), "방금", font=time_font,
+              fill="#777d84", anchor="ra")
+
+    output = io.BytesIO()
+    image.save(output, format="PNG", optimize=True)
+    return output.getvalue()
 
 
 def combat_status_labels(session: CombatSession, member: CombatParticipant) -> list[str]:
@@ -6585,6 +6653,53 @@ async def send_observation_rest(interaction: discord.Interaction, sheet_id: str,
         interaction,
         f"레레가 살짝 보고 왔는데, **{character_name}**{topic_particle(character_name)} {activity} {reaction}",
     )
+
+
+@bot.tree.command(name="메시지", description="캐릭터의 말을 메신저 말풍선으로 보여드려요!")
+@app_commands.rename(character="캐릭터", text="대사", style="화면")
+@app_commands.autocomplete(character=character_autocomplete)
+@app_commands.choices(style=[
+    app_commands.Choice(name="카카오톡", value="kakao"),
+    app_commands.Choice(name="아이폰 메시지", value="imessage"),
+])
+@app_commands.describe(character="등록한 캐릭터를 골라 주세요", text="말풍선에 넣을 대사", style="말풍선 색상을 골라 주세요")
+async def messenger_message(
+    interaction: discord.Interaction,
+    character: str,
+    text: str,
+    style: str = "kakao",
+) -> None:
+    message = text.strip()
+    if not message:
+        await send_response(interaction, "말풍선에 넣을 대사를 입력해 주세요!", ephemeral=True)
+        return
+    if len(message) > 700:
+        await send_response(interaction, "메시지는 700자까지 입력할 수 있어요.", ephemeral=True)
+        return
+
+    await interaction.response.defer(thinking=True)
+    try:
+        choices = await registry.get_character_choices_for_user(interaction.user.id)
+        selected = next((value for value, _ in choices if value.casefold() == character.casefold()), None)
+        if selected is None:
+            await interaction.followup.send("등록한 캐릭터를 골라 주세요. `/캐릭터등록`에서 먼저 등록할 수 있어요.", ephemeral=True)
+            return
+        resolved = await registry.resolve_character_reference(selected)
+        if resolved is None:
+            await interaction.followup.send("시트에서 캐릭터를 찾지 못했어요. `/캐릭터등록`을 확인해 주세요!", ephemeral=True)
+            return
+        _sheet_id, character_name = resolved
+        png = await asyncio.to_thread(render_messenger_message_png, selected, character_name, message, style)
+        if png is None:
+            quoted = "\n".join(f"> {line}" for line in message.splitlines())
+            await interaction.followup.send(f"**{character_name}**\n{quoted}")
+            return
+        await interaction.followup.send(file=discord.File(io.BytesIO(png), filename="message-bubble.png"))
+    except SheetError as exc:
+        await interaction.followup.send(str(exc), ephemeral=True)
+    except Exception as exc:
+        print(f"Messenger message render failed ({type(exc).__name__}).")
+        await interaction.followup.send("메시지 말풍선을 만들지 못했어요. 잠시 후 다시 시도해 주세요!", ephemeral=True)
 
 
 @bot.tree.command(name="관찰", description="캐릭터들이 무엇을 하고 있는지 살펴보고 올게요!")

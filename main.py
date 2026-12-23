@@ -2095,8 +2095,7 @@ def render_messenger_message_png(character_value: str, character_name: str, mess
     bubble_top = 80
     bubble_height = padding_y * 2 + max(1, len(lines)) * line_height
     height = bubble_top + bubble_height + 40
-    text_color = "#222222"
-    bubble = "#fee500"
+    text_color = "#30302d"
     image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(image)
 
@@ -2107,9 +2106,9 @@ def render_messenger_message_png(character_value: str, character_name: str, mess
               font=combat_image_font(28), fill="#55514a", anchor="mm")
     draw.text((bubble_left, 39), character_name, font=name_font, fill="#edf2ef", anchor="lm")
     draw.rounded_rectangle((bubble_left, bubble_top, bubble_right, bubble_top + bubble_height),
-                           radius=22, fill=bubble)
+                           radius=22, fill=avatar_color)
     draw.polygon(((bubble_left + 1, bubble_top + 19), (bubble_left - 5, bubble_top + 24),
-                  (bubble_left + 1, bubble_top + 29)), fill=bubble)
+                  (bubble_left + 1, bubble_top + 29)), fill=avatar_color)
     draw.multiline_text((bubble_left + padding_x, bubble_top + padding_y), "\n".join(lines),
                         font=text_font, fill=text_color, spacing=8)
     draw.text((bubble_right, bubble_top + bubble_height + 7), "방금", font=time_font,

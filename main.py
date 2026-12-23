@@ -15,7 +15,6 @@ import time
 import zipfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field, replace
-from datetime import timedelta, timezone
 from decimal import Decimal, DivisionByZero, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -435,6 +434,7 @@ class SheetRegistry:
         self._avatar_refresh_locks: dict[str, asyncio.Lock] = {}
         self._avatar_refresh_tasks: dict[str, asyncio.Task[None]] = {}
         self._avatar_refresh_pending: dict[str, set[str]] = {}
+        self._avatar_refresh_semaphore = asyncio.Semaphore(1)
 
     async def close(self) -> None:
         refresh_tasks = [task for task in self._avatar_refresh_tasks.values() if not task.done()]
@@ -601,16 +601,15 @@ class SheetRegistry:
             self._refresh_queued_character_avatars(spreadsheet_id)
         )
 
-    async def refresh_registered_character_avatars(self) -> None:
-        selections = await self._read_character_selections()
-        references = {
-            value
-            for selected in selections.values()
-            for value in selected
-            if "|" in value
-        }
-        for reference in references:
-            self.schedule_character_avatar_refresh(reference)
+    async def refresh_character_avatar(self, character_reference: str) -> bytes | None:
+        spreadsheet_id, separator, _tab = character_reference.partition("|")
+        if not separator or not spreadsheet_id:
+            return self.get_character_avatar(character_reference)
+        self.schedule_character_avatar_refresh(character_reference)
+        task = self._avatar_refresh_tasks.get(spreadsheet_id)
+        if task is not None:
+            await task
+        return self.get_character_avatar(character_reference)
 
     async def _refresh_queued_character_avatars(self, spreadsheet_id: str) -> None:
         try:
@@ -623,7 +622,7 @@ class SheetRegistry:
 
     async def _refresh_character_avatars(self, spreadsheet_id: str, tabs: set[str]) -> None:
         lock = self._avatar_refresh_locks.setdefault(spreadsheet_id, asyncio.Lock())
-        async with lock:
+        async with self._avatar_refresh_semaphore, lock:
             try:
                 session = await self._get_session()
                 url = f"https://docs.google.com/spreadsheets/d/{quote(spreadsheet_id, safe='')}/export?format=xlsx"
@@ -633,13 +632,16 @@ class SheetRegistry:
                 extracted = await asyncio.to_thread(extract_spreadsheet_avatar_images, workbook, tabs)
                 for tab, avatar in extracted.items():
                     reference = f"{spreadsheet_id}|{tab}"
+                    cache_key = reference.casefold()
+                    if self._character_avatar_cache.get(cache_key) == avatar:
+                        continue
                     path = self.avatar_cache_dir / f"{self._avatar_cache_key(reference)}.png"
                     try:
                         await asyncio.to_thread(path.write_bytes, avatar)
                     except OSError as exc:
                         print(f"Character avatar cache write failed ({type(exc).__name__}).")
                         continue
-                    self._character_avatar_cache[reference.casefold()] = avatar
+                    self._character_avatar_cache[cache_key] = avatar
             except Exception as exc:
                 print(f"Character avatar refresh failed ({type(exc).__name__}).")
 
@@ -1370,7 +1372,7 @@ async def get_character_pool_webhook(
     *,
     character_value: str,
     avatar: bytes,
-) -> tuple[discord.Webhook, MessageWebhookPoolSlot]:
+) -> tuple[discord.Webhook, MessageWebhookPoolSlot, bool]:
     await load_message_webhook_pool_state()
     webhooks = await get_channel_message_webhooks(channel)
     slots = message_character_webhook_pools.setdefault(channel.id, [])
@@ -1401,12 +1403,9 @@ async def get_character_pool_webhook(
     slot = next((item for item in slots if item.character_key == character_key), None)
     if slot is not None:
         webhook = webhooks[slot.webhook_id]
-        if slot.avatar_hash != avatar_hash or webhook.avatar is None:
-            webhook = await webhook.edit(avatar=avatar, reason="캐릭터 프로필 이미지 갱신")
-            webhooks[webhook.id] = webhook
-            slot.avatar_hash = avatar_hash
+        avatar_changed = slot.avatar_hash != avatar_hash or webhook.avatar is None
         slot.last_used = time.time()
-        return webhook, slot
+        return webhook, slot, avatar_changed
 
     slot = next((item for item in slots if not item.character_key), None)
     if slot is not None:
@@ -1420,7 +1419,7 @@ async def get_character_pool_webhook(
         slot.character_key = character_key
         slot.avatar_hash = avatar_hash
         slot.last_used = time.time()
-        return webhook, slot
+        return webhook, slot, False
 
     free_slot_number = next(
         (number for number in range(1, MESSAGE_CHARACTER_WEBHOOK_POOL_SIZE + 1) if number not in used_numbers),
@@ -1438,7 +1437,7 @@ async def get_character_pool_webhook(
             free_slot_number, webhook.id, character_key, avatar_hash, time.time()
         )
         slots.append(slot)
-        return webhook, slot
+        return webhook, slot, False
 
     slot = min(slots, key=lambda item: item.last_used)
     webhook = webhooks[slot.webhook_id]
@@ -1452,7 +1451,7 @@ async def get_character_pool_webhook(
     slot.character_key = character_key
     slot.avatar_hash = avatar_hash
     slot.last_used = time.time()
-    return webhook, slot
+    return webhook, slot, False
 
 
 async def get_shared_message_webhook(
@@ -1496,9 +1495,10 @@ async def send_character_message_webhook(
     lock = message_webhook_locks.setdefault(channel.id, asyncio.Lock())
     async with lock:
         slot: MessageWebhookPoolSlot | None = None
+        avatar_update_after_send = False
         if registered_character:
             try:
-                webhook, slot = await get_character_pool_webhook(
+                webhook, slot, avatar_update_after_send = await get_character_pool_webhook(
                     channel, character_value=character_value, avatar=avatar
                 )
             except discord.HTTPException as exc:
@@ -1523,10 +1523,70 @@ async def send_character_message_webhook(
             **options,
         )
         if slot is not None:
+            if avatar_update_after_send:
+                try:
+                    webhook = await webhook.edit(avatar=avatar, reason="메시지 전송 후 캐릭터 프로필 이미지 갱신")
+                    message_character_webhook_objects[channel.id][webhook.id] = webhook
+                    slot.avatar_hash = hashlib.sha256(avatar).hexdigest()
+                except discord.HTTPException as exc:
+                    print(f"Character webhook avatar update failed ({type(exc).__name__}).")
             try:
                 await save_message_webhook_pool_state()
             except OSError as exc:
                 print(f"Character webhook pool state save failed ({type(exc).__name__}).")
+
+
+async def refresh_messenger_avatar_after_message(
+    channel: discord.TextChannel | discord.ForumChannel | discord.VoiceChannel | discord.StageChannel,
+    *,
+    character_reference: str,
+    character_value: str,
+    avatar_before_send: bytes,
+) -> None:
+    try:
+        avatar_after_check = await registry.refresh_character_avatar(character_reference)
+        if avatar_after_check is None or avatar_after_check == avatar_before_send:
+            return
+
+        old_hash = hashlib.sha256(avatar_before_send).hexdigest()
+        new_hash = hashlib.sha256(avatar_after_check).hexdigest()
+        lock = message_webhook_locks.setdefault(channel.id, asyncio.Lock())
+        async with lock:
+            slots = message_character_webhook_pools.get(channel.id, [])
+            slot = next(
+                (item for item in slots if item.character_key == character_value.casefold()),
+                None,
+            )
+            if slot is not None:
+                if slot.avatar_hash != old_hash:
+                    return
+                webhooks = await get_channel_message_webhooks(channel)
+                webhook = webhooks.get(slot.webhook_id)
+                if webhook is None:
+                    return
+                webhook = await webhook.edit(
+                    avatar=avatar_after_check,
+                    reason="메시지 전송 후 변경된 캐릭터 프로필 이미지 적용",
+                )
+                webhooks[webhook.id] = webhook
+                slot.avatar_hash = new_hash
+                await save_message_webhook_pool_state()
+                return
+
+            webhook = message_webhooks.get(channel.id)
+            old_profile = f"{character_value}|{old_hash}"
+            if webhook is None or message_webhook_profiles.get(channel.id) != old_profile:
+                return
+            webhook = await webhook.edit(
+                avatar=avatar_after_check,
+                reason="메시지 전송 후 변경된 캐릭터 프로필 이미지 적용",
+            )
+            message_webhooks[channel.id] = webhook
+            message_webhook_profiles[channel.id] = f"{character_value}|{new_hash}"
+    except (discord.HTTPException, OSError) as exc:
+        print(f"Character webhook avatar update failed ({type(exc).__name__}).")
+    except Exception as exc:
+        print(f"Character avatar change check failed ({type(exc).__name__}).")
 
 
 async def send_flat_response(
@@ -7246,7 +7306,14 @@ async def messenger_message(
             registered_character=registered_reference is not None,
         )
         if registered_reference is not None:
-            registry.schedule_character_avatar_refresh(registered_reference)
+            asyncio.create_task(
+                refresh_messenger_avatar_after_message(
+                    channel,
+                    character_reference=registered_reference,
+                    character_value=character_value,
+                    avatar_before_send=avatar_png,
+                )
+            )
         try:
             await interaction.delete_original_response()
         except discord.HTTPException as exc:
@@ -7603,7 +7670,6 @@ async def on_ready() -> None:
         sheets = await registry.get_available_sheets()
         print(f"Loaded {len(sheets)} TRPG spreadsheets.")
         await registry.load_character_avatar_cache()
-        await registry.refresh_registered_character_avatars()
     except Exception as exc:
         print(f"TRPG spreadsheet preload failed ({type(exc).__name__}): {exc}")
     for guild in bot.guilds:

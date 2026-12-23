@@ -2054,6 +2054,7 @@ def render_combat_field(session: CombatSession) -> str:
 
 _COMBAT_FONT_CACHE: dict[int, Any] = {}
 COMBAT_VISUAL_MODES = frozenset({"레이드", "개인전", "팀전"})
+_BUNDLED_COMBAT_FONT_PATH = Path(__file__).resolve().parent / "assets" / "fonts" / "NanumGothic-Regular.ttf"
 _COMBAT_FONT_PATHS = (
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
@@ -2072,7 +2073,8 @@ def resolve_combat_font_path() -> str | None:
     if _COMBAT_FONT_DISCOVERY_DONE:
         return _COMBAT_FONT_PATH
     _COMBAT_FONT_DISCOVERY_DONE = True
-    _COMBAT_FONT_PATH = next((font_path for font_path in _COMBAT_FONT_PATHS if Path(font_path).is_file()), None)
+    font_candidates = (str(_BUNDLED_COMBAT_FONT_PATH), *_COMBAT_FONT_PATHS)
+    _COMBAT_FONT_PATH = next((font_path for font_path in font_candidates if Path(font_path).is_file()), None)
     if _COMBAT_FONT_PATH is None:
         try:
             result = subprocess.run(

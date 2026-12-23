@@ -1163,12 +1163,19 @@ async def send_flat_response(
 
 
 async def character_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+    choices: list[tuple[str, str]] = []
     try:
         choices = await registry.get_character_choices_for_user(interaction.user.id)
-        matches = [(value, name) for value, name in choices if not current or current.casefold() in name.casefold()]
-        return [app_commands.Choice(name=trim_choice_name(name), value=value) for value, name in matches[:25]]
     except Exception:
-        return []
+        pass
+    matches = [(value, name) for value, name in choices if not current or current.casefold() in name.casefold()]
+    results = [app_commands.Choice(name=trim_choice_name(name), value=value) for value, name in matches[:24]]
+    custom_name = current.strip()
+    if custom_name and len(custom_name) <= 80 and not any(
+        custom_name.casefold() in {value.casefold(), name.casefold()} for value, name in choices
+    ):
+        results.append(app_commands.Choice(name=trim_choice_name(f"직접 입력: {custom_name}"), value=custom_name))
+    return results
 
 
 async def sheet_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
@@ -6725,7 +6732,7 @@ async def send_observation_rest(interaction: discord.Interaction, sheet_id: str,
 @app_commands.guild_only()
 @app_commands.rename(character="캐릭터", text="대사")
 @app_commands.autocomplete(character=character_autocomplete)
-@app_commands.describe(character="등록한 캐릭터를 골라 주세요", text="말풍선에 넣을 대사")
+@app_commands.describe(character="등록한 캐릭터를 고르거나 NPC 이름을 직접 입력해 주세요", text="말풍선에 넣을 대사")
 async def messenger_message(
     interaction: discord.Interaction,
     character: str,
@@ -6738,22 +6745,35 @@ async def messenger_message(
     if len(message) > 700:
         await send_response(interaction, "메시지는 700자까지 입력할 수 있어요.", ephemeral=True)
         return
+    entered_character = character.strip()
+    if not entered_character:
+        await send_response(interaction, "캐릭터 이름을 입력해 주세요.", ephemeral=True)
+        return
+    if len(entered_character) > 80:
+        await send_response(interaction, "캐릭터 이름은 80자까지 입력할 수 있어요.", ephemeral=True)
+        return
 
     await interaction.response.defer(thinking=True, ephemeral=True)
     try:
-        choices = await registry.get_character_choices_for_user(interaction.user.id)
-        selected = next((value for value, _ in choices if value.casefold() == character.casefold()), None)
-        if selected is None:
-            await interaction.edit_original_response(content="등록한 캐릭터를 골라 주세요. `/캐릭터등록`에서 먼저 등록할 수 있어요.")
-            return
-        resolved = await registry.resolve_character_reference(selected)
-        if resolved is None:
-            await interaction.edit_original_response(content="시트에서 캐릭터를 찾지 못했어요. `/캐릭터등록`을 확인해 주세요!")
-            return
-        _sheet_id, character_name = resolved
+        selected = None
+        character_name = entered_character
+        if " | " in entered_character:
+            try:
+                choices = await registry.get_character_choices_for_user(interaction.user.id)
+            except Exception as exc:
+                print(f"Messenger registered-character lookup failed ({type(exc).__name__}).")
+                choices = []
+            selected = next((value for value, _ in choices if value.casefold() == entered_character.casefold()), None)
+            if selected is not None:
+                resolved = await registry.resolve_character_reference(selected)
+                if resolved is None:
+                    await interaction.edit_original_response(content="등록된 캐릭터를 시트에서 찾지 못했어요. 이름을 직접 입력해 주세요.")
+                    return
+                _sheet_id, character_name = resolved
+        character_value = selected or entered_character
         avatar_png, bubble_png = await asyncio.gather(
-            asyncio.to_thread(render_messenger_avatar_png, selected, character_name),
-            asyncio.to_thread(render_messenger_message_png, selected, message),
+            asyncio.to_thread(render_messenger_avatar_png, character_value, character_name),
+            asyncio.to_thread(render_messenger_message_png, character_value, message),
         )
         if avatar_png is None or bubble_png is None:
             font_path = resolve_combat_font_path()
@@ -6777,7 +6797,7 @@ async def messenger_message(
         await send_character_message_webhook(
             channel,
             thread=thread,
-            character_value=selected,
+            character_value=character_value,
             character_name=character_name,
             avatar=avatar_png,
             bubble=bubble_png,

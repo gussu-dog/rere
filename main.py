@@ -2067,7 +2067,8 @@ def messenger_avatar_color(character_value: str) -> tuple[int, int, int]:
 
 def messenger_bubble_color(character_value: str) -> tuple[int, int, int]:
     avatar_color = messenger_avatar_color(character_value)
-    return tuple(round(channel + (255 - channel) * 0.78) for channel in avatar_color)
+    ivory = (255, 253, 245)
+    return tuple(round(base * 0.90 + channel * 0.10) for base, channel in zip(ivory, avatar_color))
 
 
 def render_messenger_message_png(

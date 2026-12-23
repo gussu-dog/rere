@@ -2135,12 +2135,12 @@ def render_messenger_message_png(character_value: str, message: str, timestamp: 
     if Image is None or ImageDraw is None or ImageFont is None or resolve_combat_font_path() is None:
         return None
 
-    bubble_left = 8
-    max_text_width = 620
-    text_font = combat_image_font(20)
+    bubble_left = 6
+    max_text_width = 360
+    text_font = combat_image_font(16)
     time_font = combat_image_font(12)
     measure = ImageDraw.Draw(Image.new("RGB", (1, 1)))
-    padding_x, padding_y = 14, 7
+    padding_x, padding_y = 12, 8
 
     lines: list[str] = []
     for paragraph in message.splitlines() or [""]:
@@ -2156,25 +2156,29 @@ def render_messenger_message_png(character_value: str, message: str, timestamp: 
                 line += char
         lines.append(line)
 
-    line_height = 28
     longest_line = max((measure.textlength(line, font=text_font) for line in lines), default=0)
-    bubble_width = max(78, min(max_text_width + padding_x * 2, math.ceil(longest_line + padding_x * 2)))
+    bubble_width = max(70, min(max_text_width + padding_x * 2, math.ceil(longest_line + padding_x * 2)))
     bubble_right = bubble_left + bubble_width
     bubble_top = 2
-    bubble_height = padding_y * 2 + max(1, len(lines)) * line_height
-    width = bubble_right + 8
-    height = bubble_top + bubble_height + 20
+    message_text = "\n".join(lines)
+    text_bbox = measure.multiline_textbbox((0, 0), message_text, font=text_font, spacing=3)
+    text_height = text_bbox[3] - text_bbox[1]
+    bubble_height = max(34, math.ceil(text_height + padding_y * 2))
+    text_y = bubble_top + round((bubble_height - text_height) / 2) - text_bbox[1]
+    width = bubble_right + 6
+    height = bubble_top + bubble_height + 18
     text_color = "#30302d"
     image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(image)
 
     bubble_color = messenger_bubble_color(character_value)
     draw.rounded_rectangle((bubble_left, bubble_top, bubble_right, bubble_top + bubble_height),
-                           radius=18, fill=bubble_color)
-    draw.polygon(((bubble_left + 1, bubble_top + 12), (bubble_left - 5, bubble_top + 16),
-                  (bubble_left + 1, bubble_top + 20)), fill=bubble_color)
-    draw.multiline_text((bubble_left + padding_x, bubble_top + padding_y), "\n".join(lines),
-                        font=text_font, fill=text_color, spacing=4)
+                           radius=16, fill=bubble_color)
+    tail_center = bubble_top + min(17, bubble_height // 2)
+    draw.polygon(((bubble_left + 1, tail_center - 4), (bubble_left - 5, tail_center),
+                  (bubble_left + 1, tail_center + 4)), fill=bubble_color)
+    draw.multiline_text((bubble_left + padding_x, text_y), message_text,
+                        font=text_font, fill=text_color, spacing=3)
     draw.text((bubble_right, bubble_top + bubble_height + 4), timestamp, font=time_font,
               fill="#a9b2ae", anchor="ra")
 

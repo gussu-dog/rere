@@ -12,6 +12,7 @@ import re
 import subprocess
 import time
 from dataclasses import dataclass, field, replace
+from datetime import timedelta, timezone
 from decimal import Decimal, DivisionByZero, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -2064,7 +2065,12 @@ def messenger_avatar_color(character_value: str) -> tuple[int, int, int]:
     return round(red * 255), round(green * 255), round(blue * 255)
 
 
-def render_messenger_message_png(character_value: str, character_name: str, message: str) -> bytes | None:
+def render_messenger_message_png(
+    character_value: str,
+    character_name: str,
+    message: str,
+    timestamp: str,
+) -> bytes | None:
     if Image is None or ImageDraw is None or ImageFont is None or resolve_combat_font_path() is None:
         return None
 
@@ -2111,7 +2117,7 @@ def render_messenger_message_png(character_value: str, character_name: str, mess
                   (bubble_left + 1, bubble_top + 29)), fill=avatar_color)
     draw.multiline_text((bubble_left + padding_x, bubble_top + padding_y), "\n".join(lines),
                         font=text_font, fill=text_color, spacing=8)
-    draw.text((bubble_right, bubble_top + bubble_height + 7), "방금", font=time_font,
+    draw.text((bubble_right, bubble_top + bubble_height + 7), timestamp, font=time_font,
               fill="#a9b2ae", anchor="ra")
 
     output = io.BytesIO()
@@ -6680,7 +6686,11 @@ async def messenger_message(
             await interaction.followup.send("시트에서 캐릭터를 찾지 못했어요. `/캐릭터등록`을 확인해 주세요!", ephemeral=True)
             return
         _sheet_id, character_name = resolved
-        png = await asyncio.to_thread(render_messenger_message_png, selected, character_name, message)
+        message_time = interaction.created_at.astimezone(timezone(timedelta(hours=9)))
+        period = "오전" if message_time.hour < 12 else "오후"
+        hour = message_time.hour % 12 or 12
+        timestamp = f"{period} {hour}:{message_time.minute:02d}"
+        png = await asyncio.to_thread(render_messenger_message_png, selected, character_name, message, timestamp)
         if png is None:
             quoted = "\n".join(f"> {line}" for line in message.splitlines())
             await interaction.followup.send(f"**{character_name}**\n{quoted}")

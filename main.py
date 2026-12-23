@@ -2061,8 +2061,13 @@ def combat_image_font(size: int) -> Any:
 def messenger_avatar_color(character_value: str) -> tuple[int, int, int]:
     digest = hashlib.sha256(character_value.casefold().encode("utf-8")).digest()
     hue = int.from_bytes(digest[:2], "big") / 65536
-    red, green, blue = colorsys.hsv_to_rgb(hue, 0.22, 0.97)
+    red, green, blue = colorsys.hsv_to_rgb(hue, 0.55, 0.82)
     return round(red * 255), round(green * 255), round(blue * 255)
+
+
+def messenger_bubble_color(character_value: str) -> tuple[int, int, int]:
+    avatar_color = messenger_avatar_color(character_value)
+    return tuple(round(channel + (255 - channel) * 0.78) for channel in avatar_color)
 
 
 def render_messenger_message_png(
@@ -2080,9 +2085,12 @@ def render_messenger_message_png(
     bubble_left = 105
     bubble_right = width - margin
     text_font = combat_image_font(25)
-    name_font = combat_image_font(21)
     time_font = combat_image_font(14)
     measure = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+    name_size = 21
+    while name_size > 14 and measure.textlength(character_name, font=combat_image_font(name_size)) > bubble_right - bubble_left:
+        name_size -= 1
+    name_font = combat_image_font(name_size)
     padding_x, padding_y = 22, 17
     text_width = bubble_right - bubble_left - padding_x * 2
 
@@ -2107,14 +2115,15 @@ def render_messenger_message_png(
 
     avatar_x, avatar_y = margin, 11
     avatar_color = messenger_avatar_color(character_value)
+    bubble_color = messenger_bubble_color(character_value)
     draw.ellipse((avatar_x, avatar_y, avatar_x + avatar_size, avatar_y + avatar_size), fill=avatar_color)
     draw.text((avatar_x + avatar_size / 2, avatar_y + avatar_size / 2), character_name[:1] or "?",
               font=combat_image_font(28), fill="#55514a", anchor="mm")
     draw.text((bubble_left, 39), character_name, font=name_font, fill="#edf2ef", anchor="lm")
     draw.rounded_rectangle((bubble_left, bubble_top, bubble_right, bubble_top + bubble_height),
-                           radius=22, fill=avatar_color)
+                           radius=22, fill=bubble_color)
     draw.polygon(((bubble_left + 1, bubble_top + 19), (bubble_left - 5, bubble_top + 24),
-                  (bubble_left + 1, bubble_top + 29)), fill=avatar_color)
+                  (bubble_left + 1, bubble_top + 29)), fill=bubble_color)
     draw.multiline_text((bubble_left + padding_x, bubble_top + padding_y), "\n".join(lines),
                         font=text_font, fill=text_color, spacing=8)
     draw.text((bubble_right, bubble_top + bubble_height + 7), timestamp, font=time_font,

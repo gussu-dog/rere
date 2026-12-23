@@ -2060,11 +2060,11 @@ def combat_image_font(size: int) -> Any:
 def messenger_avatar_color(character_value: str) -> tuple[int, int, int]:
     digest = hashlib.sha256(character_value.casefold().encode("utf-8")).digest()
     hue = int.from_bytes(digest[:2], "big") / 65536
-    red, green, blue = colorsys.hsv_to_rgb(hue, 0.55, 0.82)
+    red, green, blue = colorsys.hsv_to_rgb(hue, 0.22, 0.97)
     return round(red * 255), round(green * 255), round(blue * 255)
 
 
-def render_messenger_message_png(character_value: str, character_name: str, message: str, style: str) -> bytes | None:
+def render_messenger_message_png(character_value: str, character_name: str, message: str) -> bytes | None:
     if Image is None or ImageDraw is None or ImageFont is None or resolve_combat_font_path() is None:
         return None
 
@@ -2095,28 +2095,25 @@ def render_messenger_message_png(character_value: str, character_name: str, mess
     bubble_top = 80
     bubble_height = padding_y * 2 + max(1, len(lines)) * line_height
     height = bubble_top + bubble_height + 40
-    palette = {
-        "kakao": ("#f1f1f1", "#fee500", "#222222"),
-        "imessage": ("#f4f4f8", "#0a84ff", "#ffffff"),
-    }
-    background, bubble, text_color = palette.get(style, palette["kakao"])
-    image = Image.new("RGB", (width, height), background)
+    text_color = "#222222"
+    bubble = "#fee500"
+    image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(image)
 
     avatar_x, avatar_y = margin, 11
     avatar_color = messenger_avatar_color(character_value)
     draw.ellipse((avatar_x, avatar_y, avatar_x + avatar_size, avatar_y + avatar_size), fill=avatar_color)
     draw.text((avatar_x + avatar_size / 2, avatar_y + avatar_size / 2), character_name[:1] or "?",
-              font=combat_image_font(28), fill="#ffffff", anchor="mm")
-    draw.text((bubble_left, 39), character_name, font=name_font, fill="#353940", anchor="lm")
+              font=combat_image_font(28), fill="#55514a", anchor="mm")
+    draw.text((bubble_left, 39), character_name, font=name_font, fill="#edf2ef", anchor="lm")
     draw.rounded_rectangle((bubble_left, bubble_top, bubble_right, bubble_top + bubble_height),
                            radius=22, fill=bubble)
-    draw.polygon(((bubble_left + 1, bubble_top + 18), (bubble_left - 10, bubble_top + 26),
-                  (bubble_left + 1, bubble_top + 34)), fill=bubble)
+    draw.polygon(((bubble_left + 1, bubble_top + 19), (bubble_left - 5, bubble_top + 24),
+                  (bubble_left + 1, bubble_top + 29)), fill=bubble)
     draw.multiline_text((bubble_left + padding_x, bubble_top + padding_y), "\n".join(lines),
                         font=text_font, fill=text_color, spacing=8)
     draw.text((bubble_right, bubble_top + bubble_height + 7), "방금", font=time_font,
-              fill="#777d84", anchor="ra")
+              fill="#a9b2ae", anchor="ra")
 
     output = io.BytesIO()
     image.save(output, format="PNG", optimize=True)
@@ -6656,18 +6653,13 @@ async def send_observation_rest(interaction: discord.Interaction, sheet_id: str,
 
 
 @bot.tree.command(name="메시지", description="캐릭터의 말을 메신저 말풍선으로 보여드려요!")
-@app_commands.rename(character="캐릭터", text="대사", style="화면")
+@app_commands.rename(character="캐릭터", text="대사")
 @app_commands.autocomplete(character=character_autocomplete)
-@app_commands.choices(style=[
-    app_commands.Choice(name="카카오톡", value="kakao"),
-    app_commands.Choice(name="아이폰 메시지", value="imessage"),
-])
-@app_commands.describe(character="등록한 캐릭터를 골라 주세요", text="말풍선에 넣을 대사", style="말풍선 색상을 골라 주세요")
+@app_commands.describe(character="등록한 캐릭터를 골라 주세요", text="말풍선에 넣을 대사")
 async def messenger_message(
     interaction: discord.Interaction,
     character: str,
     text: str,
-    style: str = "kakao",
 ) -> None:
     message = text.strip()
     if not message:
@@ -6689,7 +6681,7 @@ async def messenger_message(
             await interaction.followup.send("시트에서 캐릭터를 찾지 못했어요. `/캐릭터등록`을 확인해 주세요!", ephemeral=True)
             return
         _sheet_id, character_name = resolved
-        png = await asyncio.to_thread(render_messenger_message_png, selected, character_name, message, style)
+        png = await asyncio.to_thread(render_messenger_message_png, selected, character_name, message)
         if png is None:
             quoted = "\n".join(f"> {line}" for line in message.splitlines())
             await interaction.followup.send(f"**{character_name}**\n{quoted}")

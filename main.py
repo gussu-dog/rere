@@ -6755,7 +6755,16 @@ async def messenger_message(
             asyncio.to_thread(render_messenger_message_png, selected, message, timestamp),
         )
         if avatar_png is None or bubble_png is None:
-            await interaction.edit_original_response(content="말풍선 이미지를 만들 수 없어요. 서버의 한글 폰트 설정을 확인해 주세요.")
+            font_path = resolve_combat_font_path()
+            print(
+                "Messenger image render unavailable: "
+                f"Pillow={'ready' if Image is not None and ImageDraw is not None and ImageFont is not None else 'missing'}, "
+                f"font={Path(font_path).name if font_path else 'missing'}, "
+                f"bundled_font_exists={_BUNDLED_COMBAT_FONT_PATH.is_file()}"
+            )
+            await interaction.edit_original_response(
+                content="말풍선 이미지를 만들 수 없어요. 서버 콘솔의 `Messenger image renderer` 상태를 확인해 주세요."
+            )
             return
         channel = interaction.channel
         thread = channel if isinstance(channel, discord.Thread) else None
@@ -7117,6 +7126,13 @@ async def sync_guild_commands(guild: discord.Guild) -> None:
 @bot.event
 async def on_ready() -> None:
     print(f"{bot.user} is online!")
+    image_font_path = resolve_combat_font_path()
+    print(
+        "Messenger image renderer: "
+        f"Pillow={'ready' if Image is not None and ImageDraw is not None and ImageFont is not None else 'missing'}, "
+        f"font={Path(image_font_path).name if image_font_path else 'missing'}, "
+        f"bundled_font_exists={_BUNDLED_COMBAT_FONT_PATH.is_file()}"
+    )
     try:
         sheets = await registry.get_available_sheets()
         print(f"Loaded {len(sheets)} TRPG spreadsheets.")

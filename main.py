@@ -2135,7 +2135,7 @@ def render_messenger_message_png(character_value: str, message: str) -> bytes | 
     if Image is None or ImageDraw is None or ImageFont is None or resolve_combat_font_path() is None:
         return None
 
-    render_scale = 3
+    render_scale = 2
     bubble_left = 6 * render_scale
     max_text_width = 360 * render_scale
     text_font = combat_image_font(16 * render_scale)

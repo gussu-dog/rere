@@ -2113,6 +2113,9 @@ def combat_image_font(size: int) -> Any:
 
 
 def messenger_avatar_color(character_value: str) -> tuple[int, int, int]:
+    character_name = character_value.rsplit(" | ", 1)[-1].strip()
+    if character_name == "???":
+        return 0, 0, 0
     digest = hashlib.sha256(character_value.casefold().encode("utf-8")).digest()
     hue = int.from_bytes(digest[:2], "big") / 65536
     red, green, blue = colorsys.hsv_to_rgb(hue, 0.55, 0.82)

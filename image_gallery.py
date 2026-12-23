@@ -6,7 +6,7 @@ import sqlite3
 import time
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -19,6 +19,8 @@ IMAGE_EXTENSIONS = {
     ".apng", ".avif", ".bmp", ".gif", ".jpeg", ".jpg", ".png", ".tif", ".tiff", ".webp",
 }
 EXCLUDED_CHANNEL_NAME = "일반"
+IMAGE_REFRESH_TIME_KST = (4, 30)
+KOREA_TIMEZONE = timezone(timedelta(hours=9))
 
 
 @dataclass
@@ -538,15 +540,11 @@ async def _refreshable_message_channel(guild: discord.Guild, source_id: int):
 def install(bot: discord.Client, data_dir: Path, forum_warm_complete: asyncio.Event | None = None) -> None:
     store = ImageIndexStore(data_dir / "image-gallery.sqlite3")
     warm_started = False
+    scan_locks: dict[int, asyncio.Lock] = {}
 
-    async def warm_indices() -> None:
-        nonlocal warm_started
-        if warm_started:
-            return
-        warm_started = True
-        if forum_warm_complete is not None:
-            await forum_warm_complete.wait()
-        for guild in bot.guilds:
+    async def scan_guild(guild: discord.Guild) -> None:
+        lock = scan_locks.setdefault(guild.id, asyncio.Lock())
+        async with lock:
             await asyncio.to_thread(store.begin_guild_scan, guild.id)
             for channel in [*guild.text_channels, *guild.forums]:
                 if is_excluded_parent(channel):
@@ -554,12 +552,12 @@ def install(bot: discord.Client, data_dir: Path, forum_warm_complete: asyncio.Ev
             bot_member = guild.me
             if bot_member is None:
                 await asyncio.to_thread(store.finish_guild_scan, guild.id, 0, 1)
-                continue
+                return
             try:
                 sources, skipped = await _image_sources(guild, bot_member)
             except (discord.HTTPException, OSError, AttributeError) as exc:
                 print(f"Image gallery source list failed ({type(exc).__name__}).", flush=True)
-                continue
+                return
 
             scanned = 0
             skipped_total = skipped
@@ -572,12 +570,16 @@ def install(bot: discord.Client, data_dir: Path, forum_warm_complete: asyncio.Ev
                 name = _source_name(source, parent)
                 cursor = await asyncio.to_thread(store.source_cursor, guild.id, source_id)
                 last_message_id = cursor or 0
+                if cursor is not None and (
+                    source.last_message_id is None or source.last_message_id <= cursor
+                ):
+                    continue
                 batch: list[dict] = []
                 try:
                     history = source.history(
                         limit=None,
                         oldest_first=True,
-                        after=discord.Object(id=cursor) if cursor else None,
+                        after=discord.Object(id=cursor) if cursor is not None else None,
                     )
                     async for message in history:
                         record = _message_record(message)
@@ -623,6 +625,34 @@ def install(bot: discord.Client, data_dir: Path, forum_warm_complete: asyncio.Ev
                 flush=True,
             )
 
+    async def refresh_indices_periodically() -> None:
+        while not bot.is_closed():
+            now = datetime.now(KOREA_TIMEZONE)
+            next_refresh = now.replace(
+                hour=IMAGE_REFRESH_TIME_KST[0], minute=IMAGE_REFRESH_TIME_KST[1], second=0, microsecond=0
+            )
+            if next_refresh <= now:
+                next_refresh += timedelta(days=1)
+            await asyncio.sleep((next_refresh - now).total_seconds())
+            if bot.is_closed():
+                return
+            for guild in bot.guilds:
+                try:
+                    await scan_guild(guild)
+                except (discord.HTTPException, OSError, sqlite3.Error) as exc:
+                    print(f"Image gallery daily refresh failed ({type(exc).__name__}).", flush=True)
+
+    async def warm_indices() -> None:
+        nonlocal warm_started
+        if warm_started:
+            return
+        warm_started = True
+        if forum_warm_complete is not None:
+            await forum_warm_complete.wait()
+        # Avoid a history scan on every reconnect. Catch up daily and before
+        # image searches, using each source's persisted message cursor.
+        asyncio.create_task(refresh_indices_periodically())
+
     async def index_live_message(message: discord.Message) -> None:
         if message.guild is None:
             return
@@ -644,16 +674,21 @@ def install(bot: discord.Client, data_dir: Path, forum_warm_complete: asyncio.Ev
             await asyncio.to_thread(store.delete_message, source.id, message.id)
             return
         record = _message_record(message)
+        lock = scan_locks.setdefault(message.guild.id, asyncio.Lock())
         try:
-            await asyncio.to_thread(
-                store.save_batch,
-                message.guild.id,
-                source.id,
-                parent.id,
-                _source_name(source, parent),
-                [record],
-                message.id,
-            )
+            async with lock:
+                ready, _scanned, _skipped = await asyncio.to_thread(store.ready_state, message.guild.id)
+                if not ready:
+                    return
+                await asyncio.to_thread(
+                    store.save_batch,
+                    message.guild.id,
+                    source.id,
+                    parent.id,
+                    _source_name(source, parent),
+                    [record],
+                    message.id,
+                )
         except (sqlite3.Error, OSError) as exc:
             print(f"Image gallery live update failed ({type(exc).__name__}).", flush=True)
 
@@ -699,11 +734,17 @@ def install(bot: discord.Client, data_dir: Path, forum_warm_complete: asyncio.Ev
         if guild is None:
             await interaction.response.send_message("서버에서만 사용할 수 있어요.", ephemeral=True)
             return
+        await interaction.response.defer(thinking=True)
+        try:
+            await scan_guild(guild)
+        except (discord.HTTPException, OSError, sqlite3.Error) as exc:
+            print(f"Image gallery search refresh failed ({type(exc).__name__}).", flush=True)
+            await interaction.edit_original_response(content="이미지 목록을 갱신하지 못했어요. 잠시 후 다시 시도해 주세요.")
+            return
         ready, _scanned, skipped = await asyncio.to_thread(store.ready_state, guild.id)
         if not ready:
-            await interaction.response.send_message(
+            await interaction.edit_original_response(
                 "레레가 이미지 목록을 준비하고 있어요. 색인이 끝난 뒤 다시 시도해 주세요.",
-                ephemeral=True,
             )
             return
 
@@ -715,7 +756,6 @@ def install(bot: discord.Client, data_dir: Path, forum_warm_complete: asyncio.Ev
             and (guild.me is None or _user_can_see(guild, guild.me, image))
         ]
         if not images:
-            await interaction.response.defer(thinking=True)
             try:
                 await interaction.channel.send(
                     f"{_safe_text(author.display_name, 80)} 님이 올린 이미지를 찾지 못했어요.",
@@ -726,7 +766,6 @@ def install(bot: discord.Client, data_dir: Path, forum_warm_complete: asyncio.Ev
                 print(f"Image gallery empty result delivery failed ({type(exc).__name__}).", flush=True)
             return
 
-        await interaction.response.defer(thinking=True)
         view = ImageGalleryView(bot, store, guild, author, images, skipped_sources=skipped)
         await view.refresh_page_images()
         if not view.images:

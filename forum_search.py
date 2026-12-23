@@ -515,6 +515,17 @@ async def read_thread(thread: discord.Thread) -> ForumPost:
     return post
 
 
+async def read_thread_since(thread: discord.Thread, last_message_id: int) -> ForumPost:
+    post = post_metadata(thread)
+    async for message in thread.history(
+        limit=None,
+        oldest_first=True,
+        after=discord.Object(id=last_message_id),
+    ):
+        post.messages.append(search_message(message))
+    return post
+
+
 def make_lock(forum_id: int) -> asyncio.Lock:
     return forum_locks.setdefault(forum_id, asyncio.Lock())
 
@@ -550,7 +561,7 @@ async def search_forum(
     store: ForumIndexStore,
     progress=None,
 ) -> tuple[list[ForumHit], int, int]:
-    await load_forum_index(forum, store, progress)
+    await load_forum_index(forum, store, progress, force_reconcile=True)
     return await asyncio.to_thread(
         search_saved_index,
         store,
@@ -571,7 +582,6 @@ async def load_forum_index(
     state = await asyncio.to_thread(store.index_state, forum.id)
     if state is not None and not force_reconcile and (
         time.time() - state[3] < FORUM_REFRESH_INTERVAL_SECONDS
-        or forum.id in forum_background_refreshing
     ):
         await publish_progress(forum.id, "레레가 저장된 색인에서 글을 찾고 있어요!", progress)
         return state[0], state[1]
@@ -581,8 +591,8 @@ async def load_forum_index(
         await wait_for_index_progress(forum.id, lock, progress)
     async with lock:
         state = await asyncio.to_thread(store.index_state, forum.id)
-        # Search only waits for a metadata reconciliation when the periodic
-        # background check has fallen behind its freshness window.
+        # Searches force a lightweight catch-up; scheduled checks use the same
+        # saved message cursors once their daily freshness window expires.
         should_reconcile = state is not None and (
             force_reconcile or time.time() - state[3] >= FORUM_REFRESH_INTERVAL_SECONDS
         )
@@ -675,12 +685,19 @@ async def reconcile_forum(forum: discord.ForumChannel, store: ForumIndexStore, p
 
     skipped = 0
     for position, thread in enumerate(changed, 1):
+        old = existing.get(thread.id)
         try:
-            post = await read_thread(thread)
+            if old is None or old[2] is None:
+                post = await read_thread(thread)
+                await asyncio.to_thread(store.replace_post, forum.id, post)
+            else:
+                post = await read_thread_since(thread, old[2])
+                await asyncio.to_thread(store.upsert_post_metadata, forum.id, post)
+                for message in post.messages:
+                    await asyncio.to_thread(store.upsert_message, forum.id, forum.guild.id, post, message)
         except (discord.Forbidden, discord.NotFound, discord.HTTPException):
             skipped += 1
             continue
-        await asyncio.to_thread(store.replace_post, forum.id, post)
         if position == len(changed) or position % 10 == 0:
             await publish_progress(
                 forum.id,
@@ -884,7 +901,6 @@ def install(bot: discord.Client, data_dir: Path) -> asyncio.Event:
     warm_complete = asyncio.Event()
     forum_locks.clear()
     forum_progress.clear()
-    forum_background_refreshing.clear()
     warm_started = False
     refresh_task: asyncio.Task[None] | None = None
 
@@ -902,25 +918,13 @@ def install(bot: discord.Client, data_dir: Path) -> asyncio.Event:
             for guild in bot.guilds:
                 forums = [channel for channel in guild.channels if isinstance(channel, discord.ForumChannel)]
                 for forum in forums:
-                    state = await asyncio.to_thread(store.index_state, forum.id)
-                    if state is None or time.time() - state[3] < FORUM_REFRESH_INTERVAL_SECONDS:
-                        continue
-                    lock = make_lock(forum.id)
-                    if lock.locked():
-                        continue
-                    forum_background_refreshing.add(forum.id)
                     try:
-                        async with lock:
-                            current = await asyncio.to_thread(store.index_state, forum.id)
-                            if current is not None and time.time() - current[3] >= FORUM_REFRESH_INTERVAL_SECONDS:
-                                await reconcile_forum(forum, store)
+                        await load_forum_index(forum, store, force_reconcile=True)
                     except (discord.HTTPException, sqlite3.Error, OSError) as exc:
                         print(
                             f"Forum search background refresh failed for #{forum.name} ({type(exc).__name__}).",
                             flush=True,
                         )
-                    finally:
-                        forum_background_refreshing.discard(forum.id)
                     await asyncio.sleep(0.1)
 
     async def warm_indices() -> None:
@@ -929,27 +933,11 @@ def install(bot: discord.Client, data_dir: Path) -> asyncio.Event:
             await warm_complete.wait()
             return
         warm_started = True
-        try:
-            for guild in bot.guilds:
-                for forum in (channel for channel in guild.channels if isinstance(channel, discord.ForumChannel)):
-                    try:
-                        scanned, skipped = await load_forum_index(
-                            forum,
-                            store,
-                            lambda message: _log_warm_progress(forum.name, message),
-                            force_reconcile=True,
-                        )
-                        print(
-                            f"Forum search index ready: #{forum.name} "
-                            f"({scanned} posts, {skipped} skipped).",
-                            flush=True,
-                        )
-                    except (discord.HTTPException, sqlite3.Error, OSError) as exc:
-                        print(f"Forum search index warm-up failed for #{forum.name} ({type(exc).__name__}).", flush=True)
-        finally:
-            warm_complete.set()
-            if refresh_task is None or refresh_task.done():
-                refresh_task = asyncio.create_task(refresh_indices_periodically())
+        # Keep startup light. The persistent index is reconciled at 4 AM or
+        # when a search needs messages added since its last check.
+        warm_complete.set()
+        if refresh_task is None or refresh_task.done():
+            refresh_task = asyncio.create_task(refresh_indices_periodically())
 
     async def on_message(message: discord.Message) -> None:
         thread = message.channel
@@ -1156,12 +1144,5 @@ def install(bot: discord.Client, data_dir: Path) -> asyncio.Event:
     return warm_complete
 
 
-async def _log_warm_progress(forum_name: str, message: str) -> None:
-    if message.strip() == "레레가 찾은 글을 정리하고 있어요!":
-        return
-    print(f"Forum search warm-up #{forum_name}: {' | '.join(message.splitlines())}", flush=True)
-
-
 forum_locks: dict[int, asyncio.Lock] = {}
 forum_progress: dict[int, tuple[str, float]] = {}
-forum_background_refreshing: set[int] = set()

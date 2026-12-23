@@ -2125,8 +2125,7 @@ def render_messenger_avatar_png(character_value: str, character_name: str) -> by
     image = Image.new("RGBA", (128, 128), (0, 0, 0, 0))
     draw = ImageDraw.Draw(image)
     draw.ellipse((0, 0, 127, 127), fill=messenger_avatar_color(character_value))
-    draw.text((64, 64), character_name[:1] or "?", font=combat_image_font(76), fill="#ffffff",
-              anchor="mm", stroke_width=2, stroke_fill="#4a4a4a")
+    draw.text((64, 64), character_name[:1] or "?", font=combat_image_font(72), fill="#ffffff", anchor="mm")
     output = io.BytesIO()
     image.save(output, format="PNG", optimize=True)
     return output.getvalue()
@@ -2138,10 +2137,10 @@ def render_messenger_message_png(character_value: str, message: str, timestamp: 
 
     bubble_left = 8
     max_text_width = 620
-    text_font = combat_image_font(25)
-    time_font = combat_image_font(14)
+    text_font = combat_image_font(20)
+    time_font = combat_image_font(12)
     measure = ImageDraw.Draw(Image.new("RGB", (1, 1)))
-    padding_x, padding_y = 22, 17
+    padding_x, padding_y = 14, 7
 
     lines: list[str] = []
     for paragraph in message.splitlines() or [""]:
@@ -2157,26 +2156,26 @@ def render_messenger_message_png(character_value: str, message: str, timestamp: 
                 line += char
         lines.append(line)
 
-    line_height = 36
+    line_height = 28
     longest_line = max((measure.textlength(line, font=text_font) for line in lines), default=0)
-    bubble_width = max(100, min(max_text_width + padding_x * 2, math.ceil(longest_line + padding_x * 2)))
+    bubble_width = max(78, min(max_text_width + padding_x * 2, math.ceil(longest_line + padding_x * 2)))
     bubble_right = bubble_left + bubble_width
     bubble_top = 2
     bubble_height = padding_y * 2 + max(1, len(lines)) * line_height
     width = bubble_right + 8
-    height = bubble_top + bubble_height + 28
+    height = bubble_top + bubble_height + 20
     text_color = "#30302d"
     image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(image)
 
     bubble_color = messenger_bubble_color(character_value)
     draw.rounded_rectangle((bubble_left, bubble_top, bubble_right, bubble_top + bubble_height),
-                           radius=22, fill=bubble_color)
-    draw.polygon(((bubble_left + 1, bubble_top + 19), (bubble_left - 5, bubble_top + 24),
-                  (bubble_left + 1, bubble_top + 29)), fill=bubble_color)
+                           radius=18, fill=bubble_color)
+    draw.polygon(((bubble_left + 1, bubble_top + 12), (bubble_left - 5, bubble_top + 16),
+                  (bubble_left + 1, bubble_top + 20)), fill=bubble_color)
     draw.multiline_text((bubble_left + padding_x, bubble_top + padding_y), "\n".join(lines),
-                        font=text_font, fill=text_color, spacing=8)
-    draw.text((bubble_right, bubble_top + bubble_height + 7), timestamp, font=time_font,
+                        font=text_font, fill=text_color, spacing=4)
+    draw.text((bubble_right, bubble_top + bubble_height + 4), timestamp, font=time_font,
               fill="#a9b2ae", anchor="ra")
 
     output = io.BytesIO()

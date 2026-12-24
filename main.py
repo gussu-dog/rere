@@ -788,7 +788,7 @@ class SheetRegistry:
             escaped_tab = tab.replace("'", "''")
             use_sorted_table = spreadsheet_id == SORTED_TABLE_SPREADSHEET_ID
             ranges = (
-                [f"'{escaped_tab}'!A1:AN18", f"'{escaped_tab}'!O21:AL27", f"'{escaped_tab}'!A83:AN115", f"'{escaped_tab}'!B29:AA75", f"'{escaped_tab}'!B77:AA81", f"'{escaped_tab}'!AE12"]
+                [f"'{escaped_tab}'!A1:AN18", f"'{escaped_tab}'!O21:AL27", f"'{escaped_tab}'!A83:AN115", f"'{escaped_tab}'!B28:AA75", f"'{escaped_tab}'!B77:AA81", f"'{escaped_tab}'!AE12"]
                 if use_sorted_table else
                 [f"'{escaped_tab}'!A1:AN18", f"'{escaped_tab}'!S3:AH7", f"'{escaped_tab}'!C19:N80", f"'{escaped_tab}'!P19:AA80", f"'{escaped_tab}'!AC19:AN80", f"'{escaped_tab}'!A41:AN70", f"'{escaped_tab}'!AE9"]
             )

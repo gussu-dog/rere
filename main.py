@@ -2904,11 +2904,12 @@ def render_messenger_message_png(
     bubble_bottom = bubble_top + bubble_height
     if thought_bubble:
         # Keep the regular rounded rectangle; only replace its triangular tail
-        # with two small circles that trail down and left.
-        draw.ellipse((bubble_left - 5 * render_scale, bubble_bottom - 18 * render_scale,
-                      bubble_left + render_scale, bubble_bottom - 12 * render_scale), fill=bubble_color)
-        draw.ellipse((bubble_left - 11 * render_scale, bubble_bottom - 7 * render_scale,
-                      bubble_left - 7 * render_scale, bubble_bottom - 3 * render_scale), fill=bubble_color)
+        # with two small circles that rise toward the profile picture.
+        thought_tail_y = bubble_top + min(17 * render_scale, bubble_height // 2)
+        draw.ellipse((bubble_left - 3 * render_scale, thought_tail_y - 3 * render_scale,
+                      bubble_left + 3 * render_scale, thought_tail_y + 3 * render_scale), fill=bubble_color)
+        draw.ellipse((bubble_left - 9 * render_scale, thought_tail_y - 8 * render_scale,
+                      bubble_left - 5 * render_scale, thought_tail_y - 4 * render_scale), fill=bubble_color)
         draw.rounded_rectangle((bubble_left, bubble_top, bubble_right, bubble_bottom),
                                radius=16 * render_scale, fill=bubble_color)
     else:

@@ -947,6 +947,11 @@ class SheetRegistry:
                     if value_index is not None:
                         pairs.append((name_index, value_index))
                 if pairs:
+                    # The pulp sheet has a second skill list beside the main one.
+                    # Its merged name cell is P:S and its calculated final value is Y.
+                    adjacent_pair = (14, 23)  # offsets inside the requested B:AA range
+                    if adjacent_pair not in pairs:
+                        pairs.append(adjacent_pair)
                     return index, pairs
             return None, []
 
@@ -1000,6 +1005,11 @@ class SheetRegistry:
                     base_index = next((value for value in base_indices if name_index < value < final_index), None)
                     pairs.append((name_index, base_index, final_index))
                 if pairs:
+                    # The adjacent pulp table uses P:S for the name, T for base,
+                    # and Y for the calculated final value in the B:AA range.
+                    adjacent_pair = (14, 18, 23)
+                    if adjacent_pair not in pairs:
+                        pairs.append(adjacent_pair)
                     return index, pairs
             return None, []
 

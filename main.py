@@ -7849,13 +7849,18 @@ async def arbitrary_check(interaction: discord.Interaction, skill_value: app_com
     await send_response(interaction, f"**임의 판정 ({skill_value})**\n> 1d100 [{roll}]이 나와서 ***{result}*** {ending}")
 
 
+def format_dice_roll_result(expression: str) -> str:
+    total, rolls = DiceExpressionEvaluator(expression).evaluate()
+    dice_results = " + ".join(rolls) if rolls else f"계산값 [{format_decimal(total)}]"
+    return f"굴린 주사위: `{expression}`\n주사위 값이 {dice_results}가 나와서, [{format_decimal(total)}]예요!"
+
+
 async def roll_dice_command(interaction: discord.Interaction, expression: str, *, ephemeral: bool) -> None:
     await interaction.response.defer(ephemeral=ephemeral, thinking=True)
     try:
-        total, rolls = DiceExpressionEvaluator(expression).evaluate()
-        dice_results = " + ".join(rolls) if rolls else f"계산값 [{format_decimal(total)}]"
+        result = format_dice_roll_result(expression)
         prefix = "이건 비밀인데...\n" if ephemeral else ""
-        await interaction.edit_original_response(content=f"{prefix}굴린 주사위: `{expression}`\n주사위 값이 {dice_results}가 나와서, [{format_decimal(total)}]예요!")
+        await interaction.edit_original_response(content=f"{prefix}{result}")
     except (DiceFormatError, DiceLimitError) as exc:
         await interaction.edit_original_response(content=f"주사위 식을 읽지 못했어요. `1d100+2d6`처럼 입력해 주세요!\n{exc}")
 
@@ -7872,23 +7877,30 @@ async def secret_roll_dice(interaction: discord.Interaction, expression: str) ->
     await roll_dice_command(interaction, expression, ephemeral=True)
 
 
-async def send_chat_response(message: discord.Message, content: str, *, flat: bool = False) -> None:
+async def send_chat_response(message: discord.Message, content: str, *, flat: bool) -> None:
+    content = f"{message.author.mention} {content}"
+    allowed_mentions = discord.AllowedMentions(
+        everyone=False,
+        users=[message.author],
+        roles=False,
+        replied_user=False,
+    )
     if flat:
-        channel = message.channel
-        thread = channel if isinstance(channel, discord.Thread) else None
-        if thread is not None:
-            channel = thread.parent or await bot.fetch_channel(thread.parent_id)
-        if isinstance(channel, (discord.TextChannel, discord.ForumChannel, discord.VoiceChannel, discord.StageChannel)):
-            try:
+        try:
+            channel = message.channel
+            thread = channel if isinstance(channel, discord.Thread) else None
+            if thread is not None:
+                channel = thread.parent or await bot.fetch_channel(thread.parent_id)
+            if isinstance(channel, (discord.TextChannel, discord.ForumChannel, discord.VoiceChannel, discord.StageChannel)):
                 webhook = await get_flat_webhook(channel)
                 options: dict[str, Any] = {"username": FLAT_DISPLAY_NAME}
                 if thread is not None:
                     options["thread"] = thread
-                await webhook.send(content, allowed_mentions=discord.AllowedMentions.none(), **options)
+                await webhook.send(content, allowed_mentions=allowed_mentions, **options)
                 return
-            except discord.HTTPException as exc:
-                print(f"Flat chat response failed ({type(exc).__name__}).")
-    await message.channel.send(content, allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException as exc:
+            print(f"Flat chat response failed ({type(exc).__name__}).")
+    await message.channel.send(content, allowed_mentions=allowed_mentions)
 
 
 async def on_chat_rere_request(message: discord.Message) -> None:
@@ -7901,7 +7913,13 @@ async def on_chat_rere_request(message: discord.Message) -> None:
     request = content[prefix.end():].casefold()
     wants_fortune = "운세" in request
     wants_cheer = "응원" in request
-    if not wants_fortune and not wants_cheer:
+    dice_match = re.search(r"\d+\s*d\s*\d+", request)
+    dice_expression = ""
+    if dice_match is not None:
+        expression_match = re.match(r"[0-9d+*/()\-\s]+", request[dice_match.start():])
+        if expression_match is not None:
+            dice_expression = expression_match.group(0).strip().rstrip("+-*/")
+    if not wants_fortune and not wants_cheer and not dice_expression:
         return
     try:
         if wants_fortune:
@@ -7910,6 +7928,15 @@ async def on_chat_rere_request(message: discord.Message) -> None:
         if wants_cheer:
             response, flat = select_cheer_response()
             await send_chat_response(message, response, flat=flat)
+        if dice_expression:
+            try:
+                await send_chat_response(message, format_dice_roll_result(dice_expression), flat=False)
+            except (DiceFormatError, DiceLimitError) as exc:
+                await send_chat_response(
+                    message,
+                    f"주사위 식을 읽지 못했어요. `1d100+2d6`처럼 입력해 주세요!\n{exc}",
+                    flat=False,
+                )
     except (discord.Forbidden, discord.HTTPException) as exc:
         print(f"Chat request response failed ({type(exc).__name__}).")
 

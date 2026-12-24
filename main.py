@@ -3070,7 +3070,7 @@ def render_combat_status_png(session: CombatSession) -> bytes | None:
         tile_width = 380
         marker_diameter = min(42, max(14, int(tile_width / max_group_size) - 7))
         columns, map_header, map_top = 1, 0, 128
-        row_height = max(70, marker_diameter + 17)
+        row_height = max(70, marker_diameter + 25)
         map_height = len(axis_positions) * row_height
     else:
         width = max(480, min(720, margin * 2 + len(axis_positions) * 72))
@@ -3078,7 +3078,7 @@ def render_combat_status_png(session: CombatSession) -> bytes | None:
         tile_width = inner_width / len(axis_positions)
         columns = 2 if tile_width >= 46 else 1
         marker_diameter = min(42, max(14, int(tile_width / columns) - 7))
-        row_height = marker_diameter + 22
+        row_height = marker_diameter + 25
         max_rows = max(1, math.ceil(max_group_size / columns))
         map_header, map_top = 8, 72
         map_height = map_header + max_rows * row_height + 10
@@ -3219,8 +3219,25 @@ def render_combat_status_png(session: CombatSession) -> bytes | None:
             if (text_box[2] - text_box[0] <= marker_diameter - 4
                     and text_box[3] - text_box[1] <= marker_diameter - 4):
                 break
-        draw.multiline_text((center_x, center_y), label, font=chosen_font, fill="#ffffff", anchor="mm",
-                            align="center", spacing=0, stroke_width=1, stroke_fill="#18211d")
+        if avatar_drawn:
+            name_limit = max(8, int(slot_width) - 6)
+            name_text = member.character_name
+            name_font = combat_image_font(6)
+            for name_size in range(10, 5, -1):
+                candidate_font = combat_image_font(name_size)
+                if draw.textbbox((0, 0), name_text, font=candidate_font)[2] <= name_limit:
+                    name_font = candidate_font
+                    break
+                name_font = candidate_font
+            if draw.textbbox((0, 0), name_text, font=name_font)[2] > name_limit:
+                while name_text and draw.textbbox((0, 0), name_text + "…", font=name_font)[2] > name_limit:
+                    name_text = name_text[:-1]
+                name_text = name_text + "…" if name_text else ""
+            draw.text((center_x, y + marker_diameter + 4), name_text, font=name_font, fill="#ffffff",
+                      anchor="mm", stroke_width=2, stroke_fill="#18211d")
+        else:
+            draw.multiline_text((center_x, center_y), label, font=chosen_font, fill="#ffffff", anchor="mm",
+                                align="center", spacing=0, stroke_width=1, stroke_fill="#18211d")
 
         if participant_index in targeted:
             target_x, target_y = center_x + marker_diameter / 2 - 4, y - 5
@@ -3229,12 +3246,14 @@ def render_combat_status_png(session: CombatSession) -> bytes | None:
                          outline="#ff6961", width=2)
             draw.line((target_x - radius - 4, target_y, target_x + radius + 4, target_y), fill="#ff6961", width=1)
             draw.line((target_x, target_y - radius - 4, target_x, target_y + radius + 4), fill="#ff6961", width=1)
-            draw.multiline_text((center_x, center_y), label, font=chosen_font, fill="#ffffff", anchor="mm",
-                                align="center", spacing=0, stroke_width=1, stroke_fill="#18211d")
+            if not avatar_drawn:
+                draw.multiline_text((center_x, center_y), label, font=chosen_font, fill="#ffffff", anchor="mm",
+                                    align="center", spacing=0, stroke_width=1, stroke_fill="#18211d")
 
         bar_width = min(int(slot_width) - 3, marker_diameter + 14)
         if member.max_hp > 0 and bar_width >= 16:
-            bar_x0, bar_y0 = int(center_x - bar_width / 2), int(y + marker_diameter + 2)
+            hp_offset = 10 if avatar_drawn else 2
+            bar_x0, bar_y0 = int(center_x - bar_width / 2), int(y + marker_diameter + hp_offset)
             bar_x1, bar_y1 = bar_x0 + bar_width, bar_y0 + 15
             draw.rounded_rectangle((bar_x0, bar_y0, bar_x1, bar_y1), radius=4, fill="#3a4940")
             hp_ratio = min(1.0, max(0.0, member.hp / member.max_hp))
@@ -3261,7 +3280,7 @@ def render_combat_status_png(session: CombatSession) -> bytes | None:
             slot_width = tile_width / max(1, len(group))
             for group_index, (participant_index, member) in enumerate(group):
                 center_x = map_left + slot_width * (group_index + 0.5)
-                y = y0 + (row_height - (marker_diameter + 17)) / 2
+                y = y0 + (row_height - (marker_diameter + 25)) / 2
                 draw_marker(participant_index, member, center_x, y, slot_width)
             map_y = y1
         draw.rounded_rectangle((map_left, map_top, map_right, map_top + map_height), radius=10,

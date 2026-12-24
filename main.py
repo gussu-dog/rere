@@ -7905,7 +7905,7 @@ async def send_chat_response(message: discord.Message, content: str, *, flat: bo
 
 def parse_chat_choice_request(request_text: str) -> list[str] | None:
     marker = re.search(
-        r"골라\s*(?:줘(?:요)?|주세요|줄래(?:요)?|주실래요?|줄\s*수\s*있(?:어|나요)(?:요)?)",
+        r"(?:골라|선택\s*해)\s*(?:줘(?:요)?|주세요|줄래(?:요)?|주실래요?|줄\s*수\s*있(?:어|나요)(?:요)?)",
         request_text,
     )
     if marker is None:
@@ -7921,11 +7921,11 @@ def parse_chat_choice_request(request_text: str) -> list[str] | None:
         ).strip()
         return [
             item.strip().strip("\"'“”‘’「」『』")
-            for item in re.split(r"[,，、]", choice_text)
+            for item in re.split(r"[,，、]|(?<![A-Za-z])vs\.?(?![A-Za-z])", choice_text, flags=re.IGNORECASE)
             if item.strip().strip("\"'“”‘’「」『』")
         ]
 
-    # Accept both "A, B 중에 하나 골라줘" and "골라줘 A, B".
+    # Accept comma or "vs" between options, before or after the selection phrase.
     for choice_text in (request_text[:marker.start()], request_text[marker.end():]):
         choices = split_choices(choice_text)
         if len(choices) >= 2:

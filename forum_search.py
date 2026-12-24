@@ -7,13 +7,15 @@ import re
 import sqlite3
 import time
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import discord
 from discord import app_commands
+
+from search_permissions import can_read_history, history_is_public
 
 
 FORUM_REFRESH_INTERVAL_SECONDS = 24 * 60 * 60
@@ -186,6 +188,21 @@ class ForumIndexStore:
             self._insert_posts(database, forum_id, [post])
 
     def upsert_post_metadata(self, forum_id: int, post: ForumPost) -> None:
+        self._save_update(forum_id, post, [])
+
+    def upsert_message(self, forum_id: int, post: ForumPost, message: SearchMessage) -> None:
+        self._save_update(forum_id, post, [message])
+
+    def append_history(self, forum_id: int, post: ForumPost) -> None:
+        self._save_update(forum_id, post, post.messages, scanned=True)
+
+    def _save_update(
+        self, forum_id: int, post: ForumPost, messages: list[SearchMessage], *, scanned: bool = False
+    ) -> None:
+        # Only a successful history read proves that the gap since the previous
+        # scan was covered. Commit its messages and cursor in one transaction.
+        if not scanned:
+            post = replace(post, last_message_id=None)
         with closing(sqlite3.connect(self.path)) as database, database:
             database.execute(
                 "INSERT INTO forum_posts (forum_id, thread_id, title, jump_url, creator_id, creator_name, "
@@ -200,36 +217,18 @@ class ForumIndexStore:
                 "tags_json=excluded.tags_json, last_message_id=COALESCE(excluded.last_message_id, forum_posts.last_message_id)",
                 self._post_values(forum_id, post),
             )
-
-    def upsert_message(self, forum_id: int, guild_id: int, post: ForumPost, message: SearchMessage) -> None:
-        with closing(sqlite3.connect(self.path)) as database, database:
-            database.execute(
-                "INSERT INTO forum_posts (forum_id, thread_id, title, jump_url, creator_id, creator_name, "
-                "creator_avatar_url, created_at, archived, tags_json, last_message_id) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT(forum_id, thread_id) DO UPDATE SET title=excluded.title, jump_url=excluded.jump_url, "
-                "creator_id=COALESCE(excluded.creator_id, forum_posts.creator_id), "
-                "creator_name=CASE WHEN excluded.creator_name='' THEN forum_posts.creator_name ELSE excluded.creator_name END, "
-                "creator_avatar_url=CASE WHEN excluded.creator_avatar_url='' THEN forum_posts.creator_avatar_url "
-                "ELSE excluded.creator_avatar_url END, "
-                "created_at=COALESCE(excluded.created_at, forum_posts.created_at), archived=excluded.archived, "
-                "tags_json=excluded.tags_json, last_message_id=MAX(COALESCE(forum_posts.last_message_id, 0), "
-                "COALESCE(excluded.last_message_id, 0))",
-                self._post_values(forum_id, post),
+            database.executemany(
+                "INSERT OR REPLACE INTO forum_messages (forum_id, thread_id, message_id, author_id, author_name, "
+                "author_avatar_url, content, jump_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                ((forum_id, post.thread_id, message.message_id, message.author_id,
+                  message.author_name, message.author_avatar_url, message.content, message.jump_url)
+                 for message in messages),
             )
-            database.execute(
-                "INSERT INTO forum_messages (forum_id, thread_id, message_id, author_id, author_name, "
-                "author_avatar_url, content, jump_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT(forum_id, thread_id, message_id) DO UPDATE SET "
-                "author_id=excluded.author_id, author_name=excluded.author_name, "
-                "author_avatar_url=excluded.author_avatar_url, content=excluded.content, jump_url=excluded.jump_url",
-                (forum_id, post.thread_id, message.message_id, message.author_id,
-                 message.author_name, message.author_avatar_url, message.content, message.jump_url),
-            )
-            database.execute(
-                "UPDATE forum_index SET scanned=(SELECT COUNT(*) FROM forum_posts WHERE forum_id=?) WHERE forum_id=?",
-                (forum_id, forum_id),
-            )
+            if messages and not scanned:
+                database.execute(
+                    "UPDATE forum_index SET scanned=(SELECT COUNT(*) FROM forum_posts WHERE forum_id=?) WHERE forum_id=?",
+                    (forum_id, forum_id),
+                )
 
     def update_message_content(self, thread_id: int, message_id: int, content: str) -> int | None:
         with closing(sqlite3.connect(self.path)) as database, database:
@@ -489,13 +488,17 @@ async def list_forum_threads(forum: discord.ForumChannel) -> list[discord.Thread
 
 
 async def read_thread(thread: discord.Thread) -> ForumPost:
-    messages = [message async for message in thread.history(limit=None, oldest_first=True)]
-    starter = next((message for message in messages if message.id == thread.id), None)
+    messages = []
+    starter = None
+    async for message in thread.history(limit=None, oldest_first=True):
+        if message.id == thread.id:
+            starter = message
+        messages.append(search_message(message))
     if starter is None:
         try:
             starter = await thread.fetch_message(thread.id)
-            messages.insert(0, starter)
-        except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+            messages.insert(0, search_message(starter))
+        except discord.NotFound:
             pass
 
     creator_id = thread.owner_id or (starter.author.id if starter else None)
@@ -511,7 +514,8 @@ async def read_thread(thread: discord.Thread) -> ForumPost:
         post.creator_name = "작성자 정보 없음"
     if starter:
         post.creator_avatar_url = str(starter.author.display_avatar.url)
-    post.messages = [search_message(message) for message in messages]
+    post.messages = messages
+    post.last_message_id = max((message.message_id for message in messages), default=None)
     return post
 
 
@@ -523,6 +527,7 @@ async def read_thread_since(thread: discord.Thread, last_message_id: int) -> For
         after=discord.Object(id=last_message_id),
     ):
         post.messages.append(search_message(message))
+    post.last_message_id = max((message.message_id for message in post.messages), default=last_message_id)
     return post
 
 
@@ -675,7 +680,7 @@ async def reconcile_forum(forum: discord.ForumChannel, store: ForumIndexStore, p
         post = post_metadata(thread)
         old = existing.get(thread.id)
         tags_json = json.dumps(post.tags, ensure_ascii=False)
-        if old is None or (post.last_message_id is not None and old[2] != post.last_message_id):
+        if old is None or old[2] is None or (post.last_message_id is not None and old[2] < post.last_message_id):
             changed.append(thread)
         elif old[0] != post.title or old[1] != post.archived or old[3] != tags_json:
             metadata_only.append(post)
@@ -692,9 +697,7 @@ async def reconcile_forum(forum: discord.ForumChannel, store: ForumIndexStore, p
                 await asyncio.to_thread(store.replace_post, forum.id, post)
             else:
                 post = await read_thread_since(thread, old[2])
-                await asyncio.to_thread(store.upsert_post_metadata, forum.id, post)
-                for message in post.messages:
-                    await asyncio.to_thread(store.upsert_message, forum.id, forum.guild.id, post, message)
+                await asyncio.to_thread(store.append_history, forum.id, post)
         except (discord.Forbidden, discord.NotFound, discord.HTTPException):
             skipped += 1
             continue
@@ -714,6 +717,17 @@ def post_from_thread_event(thread: discord.Thread, creator_name: str = "") -> Fo
     if not post.creator_name:
         post.creator_name = "작성자 정보 없음"
     return post
+
+
+def may_show_results(interaction: discord.Interaction, forum_id: int, *, private: bool) -> bool:
+    guild = interaction.guild
+    forum = guild.get_channel(forum_id) if guild else None
+    return (
+        isinstance(forum, discord.ForumChannel)
+        and guild.me is not None and can_read_history(forum, guild.me)
+        and isinstance(interaction.user, discord.Member) and can_read_history(forum, interaction.user)
+        and (private or history_is_public(guild, forum))
+    )
 
 
 class SearchResultsView(discord.ui.View):
@@ -846,6 +860,10 @@ class SearchResultsView(discord.ui.View):
 
     async def change_page(self, interaction: discord.Interaction, delta: int) -> None:
         await interaction.response.defer()
+        private = interaction.message.flags.ephemeral
+        if not may_show_results(interaction, self.forum.id, private=private):
+            await interaction.edit_original_response(content="게시판을 볼 수 있는 권한이 변경됐어요.", embeds=[], view=None)
+            return
         self.page = max(0, min(self.page_count - 1, self.page + delta))
         self.update_buttons()
         await self.load_page_avatars()
@@ -949,10 +967,9 @@ def install(bot: discord.Client, data_dir: Path) -> asyncio.Event:
                 if await asyncio.to_thread(store.index_state, thread.parent_id) is None:
                     return
                 post = post_from_thread_event(thread, message.author.display_name if message.id == thread.id else "")
-                post.last_message_id = max(post.last_message_id or 0, message.id)
                 if message.id == thread.id:
                     post.creator_avatar_url = str(message.author.display_avatar.url)
-                await asyncio.to_thread(store.upsert_message, thread.parent_id, thread.guild.id, post, search_message(message))
+                await asyncio.to_thread(store.upsert_message, thread.parent_id, post, search_message(message))
             except (sqlite3.Error, OSError) as exc:
                 print(f"Forum search index message update failed ({type(exc).__name__}).", flush=True)
 
@@ -971,10 +988,7 @@ def install(bot: discord.Client, data_dir: Path) -> asyncio.Event:
                     post.creator_id = starter.author.id
                     post.creator_name = starter.author.display_name
                     post.creator_avatar_url = str(starter.author.display_avatar.url)
-                    post.messages = [search_message(starter)]
-                    post.last_message_id = max(post.last_message_id or 0, starter.id)
-                    await asyncio.to_thread(store.replace_post, thread.parent_id, post)
-                    await asyncio.to_thread(store.update_checked, thread.parent_id, thread.guild.id)
+                    await asyncio.to_thread(store.upsert_message, thread.parent_id, post, search_message(starter))
                 except (discord.Forbidden, discord.NotFound, discord.HTTPException):
                     post.last_message_id = None
                     await asyncio.to_thread(store.upsert_post_metadata, thread.parent_id, post)
@@ -1026,9 +1040,8 @@ def install(bot: discord.Client, data_dir: Path) -> asyncio.Event:
                 try:
                     message = await thread.fetch_message(payload.message_id)
                     post = post_from_thread_event(thread)
-                    post.last_message_id = max(post.last_message_id or 0, message.id)
                     await asyncio.to_thread(
-                        store.upsert_message, forum_id, thread.guild.id, post, search_message(message),
+                        store.upsert_message, forum_id, post, search_message(message),
                     )
                 except (discord.Forbidden, discord.NotFound, discord.HTTPException):
                     if "content" in payload.data or "embeds" in payload.data:
@@ -1100,18 +1113,15 @@ def install(bot: discord.Client, data_dir: Path) -> asyncio.Event:
         if not query and author is None:
             await interaction.response.send_message("검색어 또는 작성자를 입력해 주세요.", ephemeral=True)
             return
-        member = interaction.guild.me if interaction.guild else None
-        permissions = forum.permissions_for(member) if member else discord.Permissions.none()
-        user_permissions = forum.permissions_for(interaction.user) if isinstance(interaction.user, discord.Member) else discord.Permissions.none()
-        if (not permissions.view_channel or not permissions.read_message_history
-                or not user_permissions.view_channel or not user_permissions.read_message_history):
+        if not may_show_results(interaction, forum.id, private=True):
             await interaction.response.send_message(
                 "이 게시판의 게시글을 읽을 권한이 없어요. 레레에게 채널 보기와 메시지 기록 보기 권한을 주세요.",
                 ephemeral=True,
             )
             return
 
-        await interaction.response.defer(thinking=True)
+        private = not history_is_public(interaction.guild, forum)
+        await interaction.response.defer(thinking=True, ephemeral=private)
 
         async def update_progress(text: str) -> None:
             try:
@@ -1129,17 +1139,23 @@ def install(bot: discord.Client, data_dir: Path) -> asyncio.Event:
             await interaction.edit_original_response(content="검색 중 문제가 생겼어요. 잠시 후 다시 시도해 주세요.")
             return
 
+        view = None
+        embeds = []
         if not hits:
             content = "조건에 맞는 게시글이 없어요."
             if skipped:
                 content += f"\n읽지 못한 게시글 {skipped}개가 있어요. 레레의 메시지 기록 권한을 확인해 주세요."
-            await post_result_and_remove_progress(interaction, content)
-            return
-
-        view = SearchResultsView(hits, forum, query, author, scanned, skipped, store)
-        await view.load_page_avatars()
-        content, embeds = view.render()
-        await post_result_and_remove_progress(interaction, content, embeds=embeds, view=view)
+        else:
+            view = SearchResultsView(hits, forum, query, author, scanned, skipped, store)
+            await view.load_page_avatars()
+            content, embeds = view.render()
+        if not may_show_results(interaction, forum.id, private=private):
+            await interaction.edit_original_response(content="게시판을 볼 수 있는 권한이 변경됐어요.", embeds=[], view=None)
+        elif private:
+            await interaction.edit_original_response(content=content, embeds=embeds, view=view,
+                                                     allowed_mentions=discord.AllowedMentions.none())
+        else:
+            await post_result_and_remove_progress(interaction, content, embeds=embeds, view=view)
 
     return warm_complete
 

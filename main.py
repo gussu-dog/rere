@@ -11,13 +11,14 @@ import posixpath
 import random
 import re
 import subprocess
+import tempfile
 import time
 import zipfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field, replace
 from decimal import Decimal, DivisionByZero, InvalidOperation
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 from urllib.parse import quote
 
 import whispers
@@ -293,13 +294,12 @@ class CombatStatusEffect:
 @dataclass
 class CachedSkillData:
     values: dict[str, int]
-    invested_points: dict[str, int] | None
+    invested_points: dict[str, int]
     emote_key: str | None
     occupation: str | None
     expires_at: float
     weapons: list[CombatWeapon] = field(default_factory=list)
     magic_points: int | None = None
-    autocomplete_invested_points: dict[str, int] = field(default_factory=dict)
 
 
 def _xlsx_local_name(tag: str) -> str:
@@ -330,9 +330,9 @@ def _normalize_sheet_avatar(data: bytes) -> bytes | None:
         return None
     try:
         with Image.open(io.BytesIO(data)) as source:
-            avatar = source.convert("RGBA")
             resampling = getattr(Image, "Resampling", Image).LANCZOS
-            avatar.thumbnail((256, 256), resampling)
+            source.thumbnail((256, 256), resampling)
+            avatar = source.convert("RGBA")
             output = io.BytesIO()
             avatar.save(output, format="PNG", optimize=False)
             return output.getvalue()
@@ -340,11 +340,11 @@ def _normalize_sheet_avatar(data: bytes) -> bytes | None:
         return None
 
 
-def extract_spreadsheet_avatar_images(workbook: bytes, target_sheet_names: set[str] | None = None) -> dict[str, bytes]:
+def extract_spreadsheet_avatar_images(workbook: BinaryIO, target_sheet_names: set[str] | None = None) -> dict[str, bytes]:
     """Return one top-left embedded image per requested worksheet, resized for webhook avatars."""
     images: dict[str, bytes] = {}
     wanted = {name.casefold() for name in target_sheet_names} if target_sheet_names is not None else None
-    with zipfile.ZipFile(io.BytesIO(workbook)) as archive:
+    with zipfile.ZipFile(workbook) as archive:
         workbook_path = "xl/workbook.xml"
         workbook_root = ET.fromstring(archive.read(workbook_path))
         workbook_relationships = _xlsx_relationships(archive, "xl/_rels/workbook.xml.rels")
@@ -433,6 +433,7 @@ class SheetRegistry:
         self._selections_lock = asyncio.Lock()
         self._catalog_lock = asyncio.Lock()
         self._configured_sheets: list[RegisteredSpreadsheet] | None = None
+        self._catalog_retry_at = 0.0
         self._skill_cache: dict[str, CachedSkillData] = {}
         self._skill_locks: dict[str, asyncio.Lock] = {}
         self.avatar_cache_dir = data_dir / "character-avatars"
@@ -485,32 +486,34 @@ class SheetRegistry:
             raise SheetError("Google 시트에 연결하지 못했어요. 인터넷 연결과 API 키 설정을 확인해 주세요!") from exc
 
     async def get_available_sheets(self) -> list[RegisteredSpreadsheet]:
-        if self._configured_sheets is not None:
+        if self._configured_sheets is not None and time.monotonic() < self._catalog_retry_at:
             return self._configured_sheets
         if not self.api_key:
             raise SheetError(f"{GOOGLE_API_KEY_VARIABLE} 환경 변수가 설정되지 않았습니다.")
         async with self._catalog_lock:
-            if self._configured_sheets is not None:
+            if self._configured_sheets is not None and time.monotonic() < self._catalog_retry_at:
                 return self._configured_sheets
+            available = {sheet.spreadsheet_id: sheet for sheet in self._configured_sheets or []}
+            missing = [(key, label) for key, label in PRECONFIGURED_SPREADSHEETS if key not in available]
             results = await asyncio.gather(*(
-                self._read_spreadsheet_metadata(sheet_id)
-                for sheet_id, _ in PRECONFIGURED_SPREADSHEETS
+                self._read_spreadsheet_metadata(sheet_id) for sheet_id, _ in missing
             ), return_exceptions=True)
-            loaded: list[RegisteredSpreadsheet] = []
             failures: list[str] = []
-            for (spreadsheet_id, label), result in zip(PRECONFIGURED_SPREADSHEETS, results):
+            for (spreadsheet_id, label), result in zip(missing, results):
                 if isinstance(result, Exception):
                     detail = str(result) or type(result).__name__
                     failures.append(f"{label}: {detail}")
-                    print(f"Google spreadsheet load failed ({label}, {spreadsheet_id}): {detail}")
+                    print(f"Google spreadsheet load failed ({label}): {detail}")
                 else:
-                    loaded.append(result)
+                    available[spreadsheet_id] = result
+            loaded = [available[key] for key, _ in PRECONFIGURED_SPREADSHEETS if key in available]
             if not loaded:
                 details = " / ".join(failures)
                 raise SheetError(f"등록된 Google 시트를 하나도 읽지 못했어요. API 키와 시트 공유 설정을 확인해 주세요. {details}")
             if failures:
                 print(f"Loaded {len(loaded)} of {len(PRECONFIGURED_SPREADSHEETS)} configured Google spreadsheets.")
             self._configured_sheets = loaded
+            self._catalog_retry_at = time.monotonic() + 60 if failures else math.inf
             return self._configured_sheets
 
     @staticmethod
@@ -667,10 +670,13 @@ class SheetRegistry:
             try:
                 session = await self._get_session()
                 url = f"https://docs.google.com/spreadsheets/d/{quote(spreadsheet_id, safe='')}/export?format=xlsx"
-                async with session.get(url, headers={"Cache-Control": "no-cache"}) as response:
-                    response.raise_for_status()
-                    workbook = await response.read()
-                extracted = await asyncio.to_thread(extract_spreadsheet_avatar_images, workbook, tabs)
+                # Keep the XLSX seekable without holding the entire download in RAM.
+                with tempfile.TemporaryFile() as workbook:
+                    async with session.get(url, headers={"Cache-Control": "no-cache"}) as response:
+                        response.raise_for_status()
+                        async for chunk in response.content.iter_chunked(256 * 1024):
+                            await asyncio.to_thread(workbook.write, chunk)
+                    extracted = await asyncio.to_thread(extract_spreadsheet_avatar_images, workbook, tabs)
                 for tab, avatar in extracted.items():
                     reference = f"{spreadsheet_id}|{tab}"
                     cache_key = reference.casefold()
@@ -687,14 +693,19 @@ class SheetRegistry:
                 print(f"Character avatar refresh failed ({type(exc).__name__}).")
 
     async def _read_character_selections(self) -> dict[str, list[str]]:
-        if not self.selections_path.exists():
-            return {}
         try:
             contents = await asyncio.to_thread(self.selections_path.read_text, encoding="utf-8")
             data = json.loads(contents)
-            return data if isinstance(data, dict) else {}
-        except (OSError, json.JSONDecodeError):
+        except FileNotFoundError:
             return {}
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise SheetError("캐릭터 목록을 읽지 못했어요. 기존 등록 정보는 그대로 두었어요.") from exc
+        if not isinstance(data, dict) or not all(
+            isinstance(items, list) and all(isinstance(item, str) for item in items)
+            for items in data.values()
+        ):
+            raise SheetError("캐릭터 목록의 형식을 확인해 주세요. 기존 등록 정보는 그대로 두었어요.")
+        return data
 
     async def _write_character_selections(self, selections: dict[str, list[str]]) -> None:
         temporary_path = self.selections_path.with_suffix(".tmp")
@@ -709,10 +720,9 @@ class SheetRegistry:
         # Autocomplete must reflect this character sheet only. Adding every
         # standard skill here exposed skills the sheet does not actually use.
         characteristic_keys = {normalize_skill_lookup_key(name) for name in CHARACTERISTIC_NAMES}
-        priority_points = data.invested_points if data.invested_points is not None else data.autocomplete_invested_points
         invested_keys = {
             normalize_skill_lookup_key(name)
-            for name, points in priority_points.items()
+            for name, points in data.invested_points.items()
             if points > 0
         }
         values_by_key = {normalize_skill_lookup_key(name): value for name, value in data.values.items()}
@@ -788,7 +798,7 @@ class SheetRegistry:
             escaped_tab = tab.replace("'", "''")
             use_sorted_table = spreadsheet_id == SORTED_TABLE_SPREADSHEET_ID
             ranges = (
-                [f"'{escaped_tab}'!A1:AN18", f"'{escaped_tab}'!O21:AL27", f"'{escaped_tab}'!A83:AN115", f"'{escaped_tab}'!B28:AA75", f"'{escaped_tab}'!B77:AA81", f"'{escaped_tab}'!AE12"]
+                [f"'{escaped_tab}'!A1:AN18", f"'{escaped_tab}'!O21:AL27", f"'{escaped_tab}'!A83:AN115", f"'{escaped_tab}'!B30:AA75", f"'{escaped_tab}'!B77:AA81", f"'{escaped_tab}'!AE12"]
                 if use_sorted_table else
                 [f"'{escaped_tab}'!A1:AN18", f"'{escaped_tab}'!S3:AH7", f"'{escaped_tab}'!C19:N80", f"'{escaped_tab}'!P19:AA80", f"'{escaped_tab}'!AC19:AN80", f"'{escaped_tab}'!A41:AN70", f"'{escaped_tab}'!AE9"]
             )
@@ -796,9 +806,11 @@ class SheetRegistry:
             params = [("valueRenderOption", "FORMATTED_VALUE"), *(('ranges', item) for item in ranges), ("key", self.api_key)]
             root = await self._get_json(url, params)
             value_ranges = root.get("valueRanges", [])
-            invested_points = None if use_sorted_table else self._parse_invested_points(value_ranges)
-            autocomplete_invested_points = self._parse_sorted_table_skill_invested_points(value_ranges) if use_sorted_table else {}
-            values = self._parse_sorted_table_skill_values(value_ranges) if use_sorted_table else self._parse_skill_values(value_ranges)
+            if use_sorted_table:
+                values, invested_points = self._parse_sorted_table_skills(value_ranges)
+            else:
+                values = self._parse_skill_values(value_ranges)
+                invested_points = self._parse_invested_points(value_ranges)
             values.update({key: value for key, value in self._parse_characteristics(value_ranges, use_sorted_table).items() if not has_casefold_key(values, key)})
             sanity_value = self._parse_sanity_value(value_ranges)
             if sanity_value is not None and not has_casefold_key(values, "이성"):
@@ -807,8 +819,7 @@ class SheetRegistry:
             occupation = self._parse_occupation(value_ranges)
             weapons = self._parse_combat_weapons(value_ranges, use_sorted_table)
             cached = CachedSkillData(values, invested_points, emote_key, occupation, time.monotonic() + 60, weapons,
-                                     magic_points=self._parse_current_magic_points(value_ranges),
-                                     autocomplete_invested_points=autocomplete_invested_points)
+                                     magic_points=self._parse_current_magic_points(value_ranges))
             self._skill_cache[cache_key] = cached
             return cached
 
@@ -903,9 +914,13 @@ class SheetRegistry:
         result: dict[str, int] = {}
         for range_index in (2, 3, 4):
             for cells in cls._range_rows(value_ranges, range_index):
+                main_skill = cells[0] if cells else ""
+                if normalize_skill_lookup_key(main_skill) == "크툴루신화":
+                    if len(cells) > 6:
+                        add_investment(result, main_skill, parse_int(cells[6]) or 0)
+                    continue
                 if len(cells) < 10 or parse_int(cells[9]) is None:
                     continue
-                main_skill = cells[0] if cells else ""
                 specialization = cells[3] if len(cells) > 3 else ""
                 allocation = max(0, parse_int(cells[7]) or 0) if len(cells) > 7 else 0
                 scenario_or_training = max(0, parse_int(cells[11]) or 0) if len(cells) > 11 else 0
@@ -934,126 +949,32 @@ class SheetRegistry:
         return result
 
     @classmethod
-    def _parse_sorted_table_skill_values(cls, value_ranges: list[dict[str, Any]]) -> dict[str, int]:
-        result: dict[str, int] = {}
-        def find_skill_columns(rows: list[list[str]]) -> tuple[int | None, list[tuple[int, int]]]:
-            for index, row in enumerate(rows):
-                name_indices = [column for column, cell in enumerate(row) if cell.strip().startswith("기능 이름")]
-                final_indices = [column for column, cell in enumerate(row) if cell.strip() == "최종"]
-                pairs = []
-                for name_index in name_indices:
-                    next_name_index = min((other for other in name_indices if other > name_index), default=len(row))
-                    value_index = next((value for value in final_indices if name_index < value < next_name_index), None)
-                    if value_index is not None:
-                        pairs.append((name_index, value_index))
-                if pairs:
-                    # The pulp sheet has a second skill list beside the main one.
-                    # Its merged name cell is P:S and its calculated final value is Y.
-                    adjacent_pair = (14, 23)  # offsets inside the requested B:AA range
-                    if adjacent_pair not in pairs:
-                        pairs.append(adjacent_pair)
-                    return index, pairs
-            return None, []
-
-        main_rows = cls._range_rows(value_ranges, 3)
-        header_index, column_pairs = find_skill_columns(main_rows)
-        if header_index is None or not column_pairs:
-            return result
-
-        def add_rows(rows: list[list[str]], start_index: int, pairs: list[tuple[int, int]], *, skip_zero: bool = False) -> None:
-            for cells in rows[start_index:]:
-                for name_index, value_index in pairs:
-                    if max(name_index, value_index) >= len(cells):
+    def _parse_sorted_table_skills(
+        cls, value_ranges: list[dict[str, Any]]
+    ) -> tuple[dict[str, int], dict[str, int]]:
+        # Both pulp sections use B:AA. The merged headers can be blank or split
+        # across lines, so read C/G/L and P/T/Y independently of the headers.
+        values: dict[str, int] = {}
+        invested: dict[str, int] = {}
+        for section in (3, 4):
+            for row in cls._range_rows(value_ranges, section):
+                for label_col, base_col, final_col in ((1, 5, 10), (14, 18, 23)):
+                    if len(row) <= final_col:
                         continue
-                    name = cells[name_index].strip()
-                    if not name or "선택" in name:
+                    label = row[label_col]
+                    final = parse_int(row[final_col])
+                    if not label or "선택" in label or final is None or (section == 4 and final <= 0):
                         continue
-                    value = parse_int(cells[value_index])
-                    if value is None or (skip_zero and value <= 0):
+                    category, _, detail = label.partition(":")
+                    if category.strip() and detail.strip():
+                        label = f"{category.strip()} | {detail.strip()}"
+                    if not is_potential_skill_name(label) or has_casefold_key(values, label):
                         continue
-                    separator = name.find(":")
-                    if 0 < separator < len(name) - 1:
-                        name = f"{name[:separator]} | {name[separator + 1:]}"
-                    add_skill(result, name, value)
-
-        add_rows(main_rows, header_index + 1, column_pairs)
-
-        additional_rows = cls._range_rows(value_ranges, 4)
-        additional_header, additional_pairs = find_skill_columns(additional_rows)
-        if additional_pairs:
-            add_rows(additional_rows, (additional_header or 0) + 1, additional_pairs, skip_zero=True)
-        else:
-            # The lower custom-skill area reuses the main table's columns but may omit its header.
-            add_rows(additional_rows, 0, column_pairs, skip_zero=True)
-        return result
-
-    @classmethod
-    def _parse_sorted_table_skill_invested_points(cls, value_ranges: list[dict[str, Any]]) -> dict[str, int]:
-        result: dict[str, int] = {}
-
-        def find_skill_columns(rows: list[list[str]]) -> tuple[int | None, list[tuple[int, int | None, int]]]:
-            for index, row in enumerate(rows):
-                name_indices = [column for column, cell in enumerate(row) if cell.strip().startswith("기능 이름")]
-                base_indices = [column for column, cell in enumerate(row) if cell.strip() in {"기본", "기본치"}]
-                final_indices = [column for column, cell in enumerate(row) if cell.strip() == "최종"]
-                pairs = []
-                for name_index in name_indices:
-                    next_name_index = min((other for other in name_indices if other > name_index), default=len(row))
-                    final_index = next((value for value in final_indices if name_index < value < next_name_index), None)
-                    if final_index is None:
-                        continue
-                    base_index = next((value for value in base_indices if name_index < value < final_index), None)
-                    pairs.append((name_index, base_index, final_index))
-                if pairs:
-                    # The adjacent pulp table uses P:S for the name, T for base,
-                    # and Y for the calculated final value in the B:AA range.
-                    adjacent_pair = (14, 18, 23)
-                    if adjacent_pair not in pairs:
-                        pairs.append(adjacent_pair)
-                    return index, pairs
-            return None, []
-
-        main_rows = cls._range_rows(value_ranges, 3)
-        header_index, column_pairs = find_skill_columns(main_rows)
-        if header_index is None or not column_pairs:
-            return result
-
-        def add_rows(rows: list[list[str]], start_index: int, pairs: list[tuple[int, int | None, int]]) -> None:
-            for cells in rows[start_index:]:
-                for name_index, base_index, final_index in pairs:
-                    if max(name_index, final_index, base_index or 0) >= len(cells):
-                        continue
-                    name = cells[name_index].strip()
-                    if not name or "선택" in name:
-                        continue
-                    final_value = parse_int(cells[final_index])
-                    if final_value is None:
-                        continue
-                    if base_index is None:
-                        base_name = name.split(":", 1)[0].strip()
-                        base_value = next((
-                            value for skill, value in SKILL_BASE_VALUES.items()
-                            if normalize_skill_lookup_key(skill) == normalize_skill_lookup_key(base_name)
-                        ), 0)
-                    else:
-                        base_value = parse_int(cells[base_index]) or 0
-                    investment = max(0, final_value - base_value)
-                    if investment <= 0:
-                        continue
-                    separator = name.find(":")
-                    if 0 < separator < len(name) - 1:
-                        name = f"{name[:separator]} | {name[separator + 1:]}"
-                    add_investment(result, name, investment)
-
-        add_rows(main_rows, header_index + 1, column_pairs)
-
-        additional_rows = cls._range_rows(value_ranges, 4)
-        additional_header, additional_pairs = find_skill_columns(additional_rows)
-        if additional_pairs:
-            add_rows(additional_rows, (additional_header or 0) + 1, additional_pairs)
-        else:
-            add_rows(additional_rows, 0, column_pairs)
-        return result
+                    values[label] = final
+                    base = parse_int(row[base_col]) or 0
+                    if final > base:
+                        invested[label] = final - base
+        return values, invested
 
     @classmethod
     def _parse_current_magic_points(cls, value_ranges: list[dict[str, Any]]) -> int | None:
@@ -1198,6 +1119,8 @@ def is_potential_skill_name(text: str) -> bool:
         return False
     if parse_int(text) is not None:
         return False
+    if normalize_skill_lookup_key(text) == "인류학":
+        return True
     excluded_words = ("기능", "점수", "보상", "기본", "하늘색", "인류", "합계", "총합")
     return not any(word in text for word in excluded_words)
 
@@ -1869,7 +1792,8 @@ async def skill_autocomplete(interaction: discord.Interaction, current: str) -> 
         return []
     try:
         skills = await registry.get_skills(character)
-        matches = [skill for skill in skills if not current or current.casefold() in skill.casefold()]
+        query = normalize_skill_lookup_key(current)
+        matches = [skill for skill in skills if query in normalize_skill_lookup_key(skill)]
         return [app_commands.Choice(name=trim_choice_name(skill), value=skill) for skill in matches[:25]]
     except Exception:
         return []
@@ -5090,8 +5014,13 @@ class CombatLobbyView(discord.ui.View):
                         content=render_combat_session(session),
                         view=CombatLobbyView(session),
                     )
-                except (discord.HTTPException, RuntimeError) as exc:
+                except Exception as exc:
                     print(f"Combat lobby restore failed ({type(exc).__name__}).")
+                    if combat_sessions.get(session.channel_id) is session:
+                        combat_sessions.pop(session.channel_id)
+                    session.phase = "finished"
+                    loading_view_active = False
+                    raise
             loading_view_active = False
 
         try:
@@ -5249,8 +5178,23 @@ class CombatLobbyView(discord.ui.View):
                 session.initiative_logs.clear()
         except Exception as exc:
             print(f"Combat start failed ({type(exc).__name__}).")
-            await restore_lobby_view()
-            await interaction.followup.send("캐릭터 시트에서 민첩·근력·건강·크기 값을 읽지 못했어요. 잠시 후 다시 시도해 주세요.", ephemeral=True)
+            if session.phase == "lobby":
+                try:
+                    await restore_lobby_view()
+                except Exception:
+                    pass  # The failed restore already released the channel.
+            if session.phase == "lobby":
+                await interaction.followup.send("전투 준비를 마치지 못했어요. 잠시 후 다시 시작해 주세요.", ephemeral=True)
+                return
+            # Once initiative and raid state have changed, the lobby is no longer reusable.
+            if combat_sessions.get(session.channel_id) is session:
+                combat_sessions.pop(session.channel_id)
+                session.phase = "finished"
+                try:
+                    await edit_combat_message(session, content="전투를 시작하지 못했어요. 다시 모집해 주세요.", view=None, attachments=[])
+                except (discord.HTTPException, OSError, RuntimeError):
+                    pass
+            await interaction.followup.send("전투 화면을 열지 못했어요. 다시 모집해 주세요.", ephemeral=True)
 
     @discord.ui.button(label="모집 취소", style=discord.ButtonStyle.secondary, emoji="✖️")
     async def cancel_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -7628,9 +7572,25 @@ async def start_combat(interaction: discord.Interaction, mode: str = "개인전"
         fog_start_round=10 if enemy_id == "chimera" else 0,
     )
     combat_sessions[channel_id] = session
-    await interaction.response.send_message(render_combat_session(session), view=CombatLobbyView(session))
-    session.message = await interaction.original_response()
-    return True
+    sent = False
+    try:
+        response = await interaction.response.send_message(render_combat_session(session), view=CombatLobbyView(session))
+        sent = True
+        resource = getattr(response, "resource", None)
+        session.message = resource if isinstance(resource, discord.Message) else await interaction.original_response()
+        return True
+    except (discord.HTTPException, OSError) as exc:
+        print(f"Combat lobby creation failed ({type(exc).__name__}).")
+        if sent:
+            try:
+                await interaction.delete_original_response()
+            except (discord.HTTPException, OSError):
+                pass
+        await send_response(interaction, "모집창을 열지 못했어요. 잠시 후 다시 모집해 주세요.", ephemeral=True)
+        return False
+    finally:
+        if session.message is None and combat_sessions.get(channel_id) is session:
+            combat_sessions.pop(channel_id)
 
 
 async def join_combat(interaction: discord.Interaction, character: str, *, expected_session: CombatSession | None = None, team: str = "") -> bool:
@@ -7929,26 +7889,16 @@ async def observe(interaction: discord.Interaction, character: str) -> None:
             return
         invested = []
         uninvested = []
-        investment_by_skill = {name.casefold(): points for name, points in (data.invested_points or {}).items()}
-        dexterity = next((v for k, v in data.values.items() if k.casefold() == "민첩"), None)
+        investment_by_skill = {normalize_skill_lookup_key(name): points for name, points in data.invested_points.items()}
         for skill, value in data.values.items():
             if value <= 0:
                 continue
             base_name = skill.split("|", 1)[0].strip()
             if base_name.casefold() in CHARACTERISTIC_NAMES:
                 continue
-            if data.invested_points is not None:
-                points = investment_by_skill.get(skill.casefold(), 0)
-            else:
-                parts = skill.split("|", 1)
-                lookup_name = parts[1].strip() if len(parts) > 1 and parts[1].strip().casefold() == "수사과학" else base_name
-                default = SKILL_BASE_VALUES.get(lookup_name, 20)
-                if lookup_name.casefold() == "회피" and dexterity is not None:
-                    default = dexterity // 2
-                points = max(0, value - default)
-
+            points = investment_by_skill.get(normalize_skill_lookup_key(skill), 0)
             if points > 0:
-                invested.append((skill, points if data.invested_points is not None else points + 1))
+                invested.append((skill, points + 1 if sheet_id == SORTED_TABLE_SPREADSHEET_ID else points))
             else:
                 uninvested.append(skill)
 
@@ -8187,19 +8137,20 @@ def parse_chat_choice_request(request_text: str) -> list[str] | None:
         # Text after "중에" or "중에서" is explanatory, not another option.
         choice_text = re.split(r"\s+중(?:에|에서)\s*", choice_text, maxsplit=1)[0]
         # Keep the last sentence so unrelated text before the list is ignored.
+        choice_text = re.sub(r"(?<![A-Za-z])vs\.(?![A-Za-z])", "vs", choice_text, flags=re.IGNORECASE)
+        choice_text = choice_text.rstrip(" \t\r\n.!?！？;；:：")
         choice_text = re.split(r"[\n.!?！？;；:：]", choice_text)[-1].strip()
         choice_text = re.sub(
             r"\s*중(?:에서|에)?\s*(?:(?:하나|한\s*개)(?:를|만)?\s*)?$",
             "",
             choice_text,
         ).strip()
+        parts = re.split(r"[,，、/]|(?<![A-Za-z])vs(?![A-Za-z])", choice_text, flags=re.IGNORECASE)
+        if len(parts) == 1:
+            parts = re.split(r"(?:이랑|랑)(?=\s+)", choice_text)
         return [
             item.strip().strip("\"'“”‘’「」『』")
-            for item in re.split(
-                r"[,，、/]|(?<![A-Za-z])vs\.?(?![A-Za-z])|(?:이랑|랑)(?=\s+)",
-                choice_text,
-                flags=re.IGNORECASE,
-            )
+            for item in parts
             if item.strip().strip("\"'“”‘’「」『』")
         ]
 
@@ -8619,7 +8570,11 @@ class CharacterResetConfirmView(discord.ui.View):
 
     async def confirm_reset(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
-        cleared = await registry.clear_user_character_selections(self.user_id)
+        try:
+            cleared = await registry.clear_user_character_selections(self.user_id)
+        except (SheetError, OSError):
+            await interaction.edit_original_response(content="캐릭터 목록을 비우지 못했어요. 잠시 후 다시 시도해 주세요.", view=None)
+            return
         notice = "등록한 캐릭터를 모두 비웠어요." if cleared else "비울 캐릭터 목록이 없어요."
         await show_character_manager(interaction, self.user_id, notice=notice)
 

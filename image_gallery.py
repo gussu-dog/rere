@@ -14,6 +14,8 @@ from zoneinfo import ZoneInfo
 import discord
 from discord import app_commands
 
+from search_permissions import can_read_history, history_is_public
+
 
 IMAGE_EXTENSIONS = {
     ".apng", ".avif", ".bmp", ".gif", ".jpeg", ".jpg", ".png", ".tif", ".tiff", ".webp",
@@ -117,7 +119,7 @@ class ImageIndexStore:
         parent_id: int,
         source_name: str,
         messages: list[dict],
-        last_message_id: int,
+        last_message_id: int | None = None,
     ) -> None:
         with closing(sqlite3.connect(self.path)) as database, database:
             for message in messages:
@@ -139,6 +141,10 @@ class ImageIndexStore:
                         for asset in message["assets"]
                     ],
                 )
+            # A single live event says nothing about messages missed while offline.
+            # Only a history batch can advance the persisted scan position.
+            if last_message_id is None:
+                return
             database.execute(
                 "INSERT INTO image_sources (guild_id, source_id, parent_id, source_name, last_message_id) "
                 "VALUES (?, ?, ?, ?, ?) ON CONFLICT(guild_id, source_id) DO UPDATE SET "
@@ -232,11 +238,6 @@ def source_label(source: discord.abc.GuildChannel, parent: discord.abc.GuildChan
     if isinstance(source, discord.Thread):
         return f"#{parent.name} · {source.name}"
     return f"#{parent.name}"
-
-
-def can_read_history(channel: discord.abc.GuildChannel, member: discord.Member) -> bool:
-    permissions = channel.permissions_for(member)
-    return permissions.view_channel and permissions.read_message_history
 
 
 def is_excluded_parent(channel: discord.abc.GuildChannel) -> bool:
@@ -427,15 +428,17 @@ class ImageGalleryView(discord.ui.LayoutView):
                     if source is None:
                         try:
                             source = await self.guild.fetch_channel(image.source_id)
-                        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                        except discord.NotFound:
                             source = None
+                        except (discord.HTTPException, OSError):
+                            messages[message_key] = None
+                            continue
                     if not isinstance(source, (discord.TextChannel, discord.Thread)):
                         messages[message_key] = None
                         missing_messages.add(message_key)
                         continue
                     if source_parent(source) is None:
                         messages[message_key] = None
-                        missing_messages.add(message_key)
                         continue
                     try:
                         messages[message_key] = await source.fetch_message(image.message_id)
@@ -509,22 +512,7 @@ def _everyone_can_see(guild: discord.Guild, image: ImageResult) -> bool:
     if not isinstance(parent, (discord.TextChannel, discord.ForumChannel)):
         return False
 
-    permissions = parent.permissions_for(guild.default_role)
-    if not permissions.view_channel or not permissions.read_message_history:
-        return False
-
-    # A channel may be visible to @everyone while a role or member overwrite
-    # hides it from some readers. Exclude those sources from a public gallery.
-    channels = [parent]
-    category = getattr(parent, "category", None)
-    if category is not None:
-        channels.append(category)
-    for channel in channels:
-        for overwrite in channel.overwrites.values():
-            denied, _allowed = overwrite.pair()
-            if denied.view_channel or denied.read_message_history:
-                return False
-    return True
+    return not is_excluded_parent(parent) and history_is_public(guild, parent)
 
 
 async def _refreshable_message_channel(guild: discord.Guild, source_id: int):
@@ -602,7 +590,7 @@ def install(bot: discord.Client, data_dir: Path, forum_warm_complete: asyncio.Ev
                     if batch or cursor is None:
                         await asyncio.to_thread(
                             store.save_batch, guild.id, source_id, parent_id, name, batch,
-                            last_message_id or source.last_message_id or 0,
+                            last_message_id,
                         )
                 except (discord.Forbidden, discord.HTTPException, OSError, sqlite3.Error) as exc:
                     skipped_total += 1
@@ -687,7 +675,6 @@ def install(bot: discord.Client, data_dir: Path, forum_warm_complete: asyncio.Ev
                     parent.id,
                     _source_name(source, parent),
                     [record],
-                    message.id,
                 )
         except (sqlite3.Error, OSError) as exc:
             print(f"Image gallery live update failed ({type(exc).__name__}).", flush=True)
@@ -744,7 +731,7 @@ def install(bot: discord.Client, data_dir: Path, forum_warm_complete: asyncio.Ev
         ready, _scanned, skipped = await asyncio.to_thread(store.ready_state, guild.id)
         if not ready:
             await interaction.edit_original_response(
-                "레레가 이미지 목록을 준비하고 있어요. 색인이 끝난 뒤 다시 시도해 주세요.",
+                content="레레가 이미지 목록을 준비하고 있어요. 잠시 후 다시 시도해 주세요.",
             )
             return
 

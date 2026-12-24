@@ -227,7 +227,7 @@ class Game:
     def success_rate(self, player: Player, *, attack: bool = False) -> int:
         skills = {"사격"} if attack else ROLE_SKILLS[player.role]
         value = sum(max(0, value) for name, value in player.skill_values.items()
-                    if any(part.strip() in skills for part in name.replace("(", "|").replace(")", "").split("|")))
+                    if any("".join(part.split()) in skills for part in name.replace("(", "|").replace(")", "").split("|")))
         return min(90, 50 + max(0, value) * 3 // 5)
 
     def check(self, player: Player, *, attack: bool = False, automatic: bool = False) -> bool:

@@ -1097,7 +1097,7 @@ class GameView(MafiaView):
                 choices = [(value, name) for value, name in choices if value.casefold() not in joined]
                 if not choices:
                     await picker_message.edit(
-                        content="참가할 캐릭터가 없어요. /캐릭터등록으로 등록해 주세요. 이미 참가한 캐릭터는 목록에서 빠져요.",
+                        content="참가할 캐릭터가 없어요. /캐릭터편집에서 등록해 주세요. 이미 참가한 캐릭터는 목록에서 빠져요.",
                         view=None,
                     )
                     return
@@ -1110,7 +1110,7 @@ class GameView(MafiaView):
             print(f"Mafia character picker failed ({type(exc).__name__}; HTTP {getattr(exc, 'status', None)}; code {getattr(exc, 'code', None)}).", flush=True)
             print("".join(traceback.format_tb(exc.__traceback__)), flush=True)
             await picker_message.edit(
-                content="캐릭터 목록을 불러오지 못했어요. /캐릭터목록에서 등록 상태를 확인한 뒤 참여를 다시 눌러 주세요.",
+                content="캐릭터 목록을 불러오지 못했어요. /캐릭터편집에서 등록 상태를 확인한 뒤 참여를 다시 눌러 주세요.",
                 view=None,
             )
 

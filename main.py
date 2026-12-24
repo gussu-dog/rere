@@ -558,6 +558,24 @@ class SheetRegistry:
                 await self._write_character_selections(selections)
             return removed
 
+    async def remove_user_character_selections(self, user_id: int, values: list[str]) -> int:
+        requested = set(values)
+        if not requested:
+            return 0
+        async with self._selections_lock:
+            selections = await self._read_character_selections()
+            user_key = str(user_id)
+            current = selections.get(user_key, [])
+            updated = [value for value in current if value not in requested]
+            removed = len(current) - len(updated)
+            if removed:
+                if updated:
+                    selections[user_key] = updated
+                else:
+                    selections.pop(user_key, None)
+                await self._write_character_selections(selections)
+            return removed
+
     async def add_user_character_selections(self, user_id: int, spreadsheet_id: str, selected_values: list[str]) -> None:
         valid = {value for value, _ in await self.get_character_tab_choices(spreadsheet_id)}
         selected = list(dict.fromkeys(value for value in selected_values if value in valid))
@@ -1682,37 +1700,6 @@ async def character_autocomplete(interaction: discord.Interaction, current: str)
     ):
         results.append(app_commands.Choice(name=trim_choice_name(f"직접 입력: {custom_name}"), value=custom_name))
     return results
-
-
-async def sheet_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
-    try:
-        sheets = await registry.get_available_sheets()
-        matches = [(sheet.spreadsheet_id, sheet.title) for sheet in sheets if not current or current.casefold() in sheet.title.casefold()]
-        return [app_commands.Choice(name=trim_choice_name(title), value=sheet_id) for sheet_id, title in matches[:25]]
-    except SheetError as exc:
-        print(f"Spreadsheet autocomplete failed: {exc}")
-        return []
-    except Exception as exc:
-        print(f"Spreadsheet autocomplete failed ({type(exc).__name__}).")
-        return []
-
-
-async def registration_character_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
-    # The interaction namespace uses the renamed Discord option name (Korean)
-    # on some discord.py versions, and the Python parameter name on others.
-    sheet_id = getattr(interaction.namespace, "sheet", None) or getattr(interaction.namespace, "시트", None)
-    if not sheet_id:
-        return []
-    try:
-        choices = await registry.get_character_tab_choices(sheet_id)
-        matches = [(value, name) for value, name in choices if not current or current.casefold() in name.casefold()]
-        return [app_commands.Choice(name=trim_choice_name(name), value=value) for value, name in matches[:25]]
-    except SheetError as exc:
-        print(f"Character tab autocomplete failed for {sheet_id}: {exc}")
-        return []
-    except Exception as exc:
-        print(f"Character tab autocomplete failed for {sheet_id} ({type(exc).__name__}).")
-        return []
 
 
 async def skill_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
@@ -4840,7 +4827,7 @@ class CombatLobbyView(discord.ui.View):
             joined = {member.character_value.casefold() for member in session.participants}
             choices = [(value, label) for value, label in owned if value.casefold() not in joined]
             if not choices:
-                await interaction.followup.send("참가할 캐릭터가 없어요. `/캐릭터등록`을 먼저 해 주세요. 이미 참가한 캐릭터는 목록에서 제외돼요.", ephemeral=True)
+                await interaction.followup.send("참가할 캐릭터가 없어요. `/캐릭터편집`에서 먼저 등록해 주세요. 이미 참가한 캐릭터는 목록에서 제외돼요.", ephemeral=True)
                 return
             await interaction.followup.send(
                 f"{team}에 참가할 캐릭터를 선택해 주세요." if team else "참가할 캐릭터를 선택해 주세요.",
@@ -7395,7 +7382,7 @@ async def join_combat(interaction: discord.Interaction, character: str, *, expec
         return False
     resolved = await registry.resolve_character_reference(selected)
     if resolved is None:
-        await interaction.edit_original_response(content="캐릭터 시트를 찾지 못했어요. `/캐릭터등록`에서 다시 등록해 주세요.", view=None)
+        await interaction.edit_original_response(content="캐릭터 시트를 찾지 못했어요. `/캐릭터편집`에서 등록 상태를 확인해 주세요.", view=None)
         return False
     display_name = selected.partition("|")[2].strip()
     async with session.lock:
@@ -7648,7 +7635,7 @@ async def observe(interaction: discord.Interaction, character: str) -> None:
     try:
         resolved = await registry.resolve_character_reference(character)
         if resolved is None:
-            await send_response(interaction, "등록된 캐릭터를 시트에서 찾지 못했어요. `/캐릭터등록`에서 다시 등록해 주세요!", ephemeral=True)
+            await send_response(interaction, "등록된 캐릭터를 시트에서 찾지 못했어요. `/캐릭터편집`에서 등록 상태를 확인해 주세요!", ephemeral=True)
             return
         sheet_id, character_name = resolved
 
@@ -7796,7 +7783,7 @@ async def skill_check(interaction: discord.Interaction, character: str, skill: s
     try:
         skill_value = await registry.get_skill_value(character, skill)
         if skill_value is None:
-            await send_response(interaction, "캐릭터나 기능값을 시트에서 찾지 못했어요. `/캐릭터등록`에서 캐릭터를 등록하고 기능 이름을 확인해 주세요!")
+            await send_response(interaction, "캐릭터나 기능값을 시트에서 찾지 못했어요. `/캐릭터편집`에서 캐릭터를 등록하고 기능 이름을 확인해 주세요!")
             return
         character_name = character.partition("|")[2].strip() or character
         mode_label = {"패널티+1": " — 패널티 +1", "패널티+2": " — 패널티 +2", "보너스+1": " — 보너스 +1", "보너스+2": " — 보너스 +2"}.get(mode, "")
@@ -7895,71 +7882,378 @@ async def fortune(interaction: discord.Interaction) -> None:
     await send_response(interaction, random.choice(FORTUNES))
 
 
-@bot.tree.command(name="캐릭터등록", description="시트와 캐릭터를 고르고 최대 5명까지 등록해요!")
-@app_commands.guild_only()
-@app_commands.rename(sheet="시트", character1="캐릭터1", character2="캐릭터2", character3="캐릭터3", character4="캐릭터4", character5="캐릭터5")
-@app_commands.autocomplete(sheet=sheet_autocomplete, character1=registration_character_autocomplete, character2=registration_character_autocomplete, character3=registration_character_autocomplete, character4=registration_character_autocomplete, character5=registration_character_autocomplete)
-async def register_characters(
+CharacterManagerEntry = tuple[str, str, str]
+CHARACTER_MANAGER_PAGE_SIZE = 8
+
+
+async def get_character_manager_entries(user_id: int) -> list[CharacterManagerEntry]:
+    selected = await registry.get_user_character_selection(user_id) or []
+    if not selected:
+        return []
+    selected_set = set(selected)
+    entries: list[CharacterManagerEntry] = []
+    seen: set[str] = set()
+    sheets = await registry.get_available_sheets()
+    for sheet in sheets:
+        for tab in sheet.tabs:
+            reference = f"{sheet.spreadsheet_id}|{tab}"
+            if reference in selected_set:
+                entries.append((reference, sheet.title, tab))
+                seen.add(reference)
+    for reference in selected:
+        if reference in seen:
+            continue
+        sheet_id, separator, tab = reference.partition("|")
+        sheet = next((item for item in sheets if item.spreadsheet_id == sheet_id), None)
+        entries.append((reference, sheet.title if sheet else "시트에서 찾을 수 없음", tab if separator else reference))
+    return entries
+
+
+def render_character_manager(entries: list[CharacterManagerEntry], page: int, notice: str = "") -> str:
+    page_count = max(1, (len(entries) + CHARACTER_MANAGER_PAGE_SIZE - 1) // CHARACTER_MANAGER_PAGE_SIZE)
+    page = max(0, min(page, page_count - 1))
+    start = page * CHARACTER_MANAGER_PAGE_SIZE
+    visible = entries[start:start + CHARACTER_MANAGER_PAGE_SIZE]
+    lines = [f"{tab} · {source}" for _reference, source, tab in visible]
+    if not lines:
+        body = "등록한 캐릭터가 없어요. 아래 버튼으로 추가할 수 있어요."
+    else:
+        body = f"등록 {len(entries)}명 · {page + 1}/{page_count}\n```text\n" + "\n".join(lines) + "\n```"
+    content = "**캐릭터 편집**\n" + (f"{notice}\n" if notice else "") + body
+    return content[:1950] + ("…" if len(content) > 1950 else "")
+
+
+async def show_character_manager(
     interaction: discord.Interaction,
-    sheet: str,
-    character1: str,
-    character2: str | None = None,
-    character3: str | None = None,
-    character4: str | None = None,
-    character5: str | None = None,
+    user_id: int,
+    *,
+    page: int = 0,
+    notice: str = "",
 ) -> None:
+    entries = await get_character_manager_entries(user_id)
+    page_count = max(1, (len(entries) + CHARACTER_MANAGER_PAGE_SIZE - 1) // CHARACTER_MANAGER_PAGE_SIZE)
+    page = max(0, min(page, page_count - 1))
+    await interaction.edit_original_response(
+        content=render_character_manager(entries, page, notice),
+        view=CharacterManagerView(user_id, entries, page),
+    )
+
+
+class CharacterRemovalSelect(discord.ui.Select):
+    def __init__(self, entries: list[CharacterManagerEntry], page: int) -> None:
+        start = page * CHARACTER_MANAGER_PAGE_SIZE
+        options = [
+            discord.SelectOption(
+                label=trim_choice_name(tab),
+                value=str(index),
+                description=trim_choice_name(f"시트: {source}"),
+            )
+            for index, (_reference, source, tab) in enumerate(
+                entries[start:start + CHARACTER_MANAGER_PAGE_SIZE], start=start
+            )
+        ]
+        super().__init__(
+            placeholder="삭제할 캐릭터 선택",
+            options=options,
+            min_values=1,
+            max_values=max(1, len(options)),
+            row=1,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        view = self.view
+        if not isinstance(view, CharacterManagerView):
+            return
+        view.selected_to_remove = [view.entries[int(value)][0] for value in self.values]
+        view.remove_button.disabled = not view.selected_to_remove
+        await interaction.response.edit_message(view=view)
+
+
+class CharacterManagerView(discord.ui.View):
+    def __init__(self, user_id: int, entries: list[CharacterManagerEntry], page: int = 0) -> None:
+        super().__init__(timeout=900)
+        self.user_id = user_id
+        self.entries = entries
+        self.page = page
+        self.selected_to_remove: list[str] = []
+
+        add_button = discord.ui.Button(label="캐릭터 추가", style=discord.ButtonStyle.primary, row=0)
+        add_button.callback = self.open_add
+        self.add_item(add_button)
+
+        reset_button = discord.ui.Button(label="전체 초기화", style=discord.ButtonStyle.danger, row=0, disabled=not entries)
+        reset_button.callback = self.open_reset
+        self.add_item(reset_button)
+
+        if entries:
+            self.add_item(CharacterRemovalSelect(entries, page))
+
+        self.remove_button = discord.ui.Button(label="선택 삭제", style=discord.ButtonStyle.secondary, row=2, disabled=True)
+        self.remove_button.callback = self.remove_selected
+        self.add_item(self.remove_button)
+
+        page_count = max(1, (len(entries) + CHARACTER_MANAGER_PAGE_SIZE - 1) // CHARACTER_MANAGER_PAGE_SIZE)
+        previous = discord.ui.Button(label="이전", style=discord.ButtonStyle.secondary, row=3, disabled=page <= 0)
+        previous.callback = self.change_page(-1)
+        self.add_item(previous)
+        following = discord.ui.Button(label="다음", style=discord.ButtonStyle.secondary, row=3, disabled=page >= page_count - 1)
+        following.callback = self.change_page(1)
+        self.add_item(following)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("이 캐릭터 편집 창을 연 사람만 사용할 수 있어요.", ephemeral=True)
+            return False
+        return True
+
+    async def open_add(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
+        try:
+            sheets = await registry.get_available_sheets()
+        except SheetError as exc:
+            await interaction.edit_original_response(content=str(exc), view=None)
+            return
+        await interaction.edit_original_response(
+            content="캐릭터가 들어 있는 시트를 선택해 주세요.",
+            view=CharacterSheetPickerView(self.user_id, self.entries, self.page, sheets),
+        )
+
+    async def open_reset(self, interaction: discord.Interaction) -> None:
+        await interaction.response.edit_message(
+            content="등록한 캐릭터를 모두 비울까요?",
+            view=CharacterResetConfirmView(self.user_id),
+        )
+
+    async def remove_selected(self, interaction: discord.Interaction) -> None:
+        if not self.selected_to_remove:
+            await interaction.response.send_message("삭제할 캐릭터를 먼저 선택해 주세요.", ephemeral=True)
+            return
+        await interaction.response.defer()
+        try:
+            removed = await registry.remove_user_character_selections(self.user_id, self.selected_to_remove)
+            await show_character_manager(interaction, self.user_id, page=self.page, notice=f"캐릭터 {removed}명을 삭제했어요.")
+        except Exception as exc:
+            print(f"Character removal failed ({type(exc).__name__}).")
+            await interaction.edit_original_response(content="캐릭터를 삭제하지 못했어요. 다시 시도해 주세요.", view=self)
+
+    def change_page(self, step: int):
+        async def callback(interaction: discord.Interaction) -> None:
+            await interaction.response.defer()
+            await show_character_manager(interaction, self.user_id, page=self.page + step)
+        return callback
+
+
+class CharacterSheetSelect(discord.ui.Select):
+    def __init__(self, sheets: list[RegisteredSpreadsheet], page: int) -> None:
+        start = page * 25
+        options = [
+            discord.SelectOption(label=trim_choice_name(sheet.title), value=str(index))
+            for index, sheet in enumerate(sheets[start:start + 25], start=start)
+        ]
+        super().__init__(placeholder="시트 선택", options=options, min_values=1, max_values=1, row=0)
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        view = self.view
+        if not isinstance(view, CharacterSheetPickerView):
+            return
+        sheet = view.sheets[int(self.values[0])]
+        await interaction.response.defer()
+        try:
+            choices = await registry.get_character_tab_choices(sheet.spreadsheet_id)
+        except SheetError as exc:
+            await interaction.edit_original_response(content=str(exc), view=None)
+            return
+        if not choices:
+            await interaction.edit_original_response(content="시트에서 캐릭터 목록을 찾지 못했어요.", view=None)
+            return
+        await interaction.edit_original_response(
+            content=f"**{sheet.title}**에서 추가할 캐릭터를 골라 주세요. 여러 명을 한 번에 선택할 수 있어요.",
+            view=CharacterTabPickerView(
+                view.user_id, view.entries, view.manager_page, view.sheets, sheet, choices
+            ),
+        )
+
+
+class CharacterSheetPickerView(discord.ui.View):
+    def __init__(
+        self,
+        user_id: int,
+        entries: list[CharacterManagerEntry],
+        manager_page: int,
+        sheets: list[RegisteredSpreadsheet],
+        page: int = 0,
+    ) -> None:
+        super().__init__(timeout=900)
+        self.user_id = user_id
+        self.entries = entries
+        self.manager_page = manager_page
+        self.sheets = sheets
+        self.page = page
+        self.add_item(CharacterSheetSelect(sheets, page))
+        page_count = max(1, (len(sheets) + 24) // 25)
+        previous = discord.ui.Button(label="이전", style=discord.ButtonStyle.secondary, row=1, disabled=page <= 0)
+        previous.callback = self.change_page(-1)
+        self.add_item(previous)
+        following = discord.ui.Button(label="다음", style=discord.ButtonStyle.secondary, row=1, disabled=page >= page_count - 1)
+        following.callback = self.change_page(1)
+        self.add_item(following)
+        back = discord.ui.Button(label="돌아가기", style=discord.ButtonStyle.secondary, row=1)
+        back.callback = self.go_back
+        self.add_item(back)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("이 캐릭터 편집 창을 연 사람만 사용할 수 있어요.", ephemeral=True)
+            return False
+        return True
+
+    def change_page(self, step: int):
+        async def callback(interaction: discord.Interaction) -> None:
+            await interaction.response.edit_message(
+                content="캐릭터가 들어 있는 시트를 선택해 주세요.",
+                view=CharacterSheetPickerView(
+                    self.user_id, self.entries, self.manager_page, self.sheets, self.page + step
+                ),
+            )
+        return callback
+
+    async def go_back(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
+        await show_character_manager(interaction, self.user_id, page=self.manager_page)
+
+
+class CharacterTabSelect(discord.ui.Select):
+    def __init__(self, sheet_title: str, choices: list[tuple[str, str]], page: int) -> None:
+        start = page * 25
+        options = [
+            discord.SelectOption(
+                label=trim_choice_name(name),
+                value=str(index),
+                description=trim_choice_name(f"시트: {sheet_title}"),
+            )
+            for index, (_reference, name) in enumerate(choices[start:start + 25], start=start)
+        ]
+        super().__init__(
+            placeholder="추가할 캐릭터 선택",
+            options=options,
+            min_values=1,
+            max_values=max(1, len(options)),
+            row=0,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        view = self.view
+        if not isinstance(view, CharacterTabPickerView):
+            return
+        selected = [view.choices[int(value)][0] for value in self.values]
+        await interaction.response.defer()
+        try:
+            before = set(await registry.get_user_character_selection(view.user_id) or [])
+            await registry.add_user_character_selections(view.user_id, view.sheet.spreadsheet_id, selected)
+            added = sum(value not in before for value in selected)
+            notice = f"캐릭터 {added}명을 추가했어요." if added else "선택한 캐릭터는 이미 등록되어 있어요."
+            await show_character_manager(interaction, view.user_id, page=view.manager_page, notice=notice)
+        except Exception as exc:
+            print(f"Character addition failed ({type(exc).__name__}).")
+            await interaction.edit_original_response(content="캐릭터를 추가하지 못했어요. 다시 시도해 주세요.", view=None)
+
+
+class CharacterTabPickerView(discord.ui.View):
+    def __init__(
+        self,
+        user_id: int,
+        entries: list[CharacterManagerEntry],
+        manager_page: int,
+        sheets: list[RegisteredSpreadsheet],
+        sheet: RegisteredSpreadsheet,
+        choices: list[tuple[str, str]],
+        page: int = 0,
+    ) -> None:
+        super().__init__(timeout=900)
+        self.user_id = user_id
+        self.entries = entries
+        self.manager_page = manager_page
+        self.sheets = sheets
+        self.sheet = sheet
+        self.choices = choices
+        self.page = page
+        self.add_item(CharacterTabSelect(sheet.title, choices, page))
+        page_count = max(1, (len(choices) + 24) // 25)
+        previous = discord.ui.Button(label="이전", style=discord.ButtonStyle.secondary, row=1, disabled=page <= 0)
+        previous.callback = self.change_page(-1)
+        self.add_item(previous)
+        following = discord.ui.Button(label="다음", style=discord.ButtonStyle.secondary, row=1, disabled=page >= page_count - 1)
+        following.callback = self.change_page(1)
+        self.add_item(following)
+        back = discord.ui.Button(label="시트 다시 선택", style=discord.ButtonStyle.secondary, row=1)
+        back.callback = self.go_back
+        self.add_item(back)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("이 캐릭터 편집 창을 연 사람만 사용할 수 있어요.", ephemeral=True)
+            return False
+        return True
+
+    def change_page(self, step: int):
+        async def callback(interaction: discord.Interaction) -> None:
+            await interaction.response.edit_message(
+                content=f"**{self.sheet.title}**에서 추가할 캐릭터를 골라 주세요. 여러 명을 한 번에 선택할 수 있어요.",
+                view=CharacterTabPickerView(
+                    self.user_id, self.entries, self.manager_page, self.sheets,
+                    self.sheet, self.choices, self.page + step,
+                ),
+            )
+        return callback
+
+    async def go_back(self, interaction: discord.Interaction) -> None:
+        await interaction.response.edit_message(
+            content="캐릭터가 들어 있는 시트를 선택해 주세요.",
+            view=CharacterSheetPickerView(
+                self.user_id, self.entries, self.manager_page, self.sheets
+            ),
+        )
+
+
+class CharacterResetConfirmView(discord.ui.View):
+    def __init__(self, user_id: int) -> None:
+        super().__init__(timeout=120)
+        self.user_id = user_id
+        confirm = discord.ui.Button(label="모두 비우기", style=discord.ButtonStyle.danger)
+        confirm.callback = self.confirm_reset
+        self.add_item(confirm)
+        cancel = discord.ui.Button(label="취소", style=discord.ButtonStyle.secondary)
+        cancel.callback = self.cancel_reset
+        self.add_item(cancel)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("이 캐릭터 편집 창을 연 사람만 사용할 수 있어요.", ephemeral=True)
+            return False
+        return True
+
+    async def confirm_reset(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
+        cleared = await registry.clear_user_character_selections(self.user_id)
+        notice = "등록한 캐릭터를 모두 비웠어요." if cleared else "비울 캐릭터 목록이 없어요."
+        await show_character_manager(interaction, self.user_id, notice=notice)
+
+    async def cancel_reset(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
+        await show_character_manager(interaction, self.user_id)
+
+
+@bot.tree.command(name="캐릭터편집", description="내 캐릭터 목록을 보고 추가하거나 삭제해요!")
+@app_commands.guild_only()
+async def edit_characters(interaction: discord.Interaction) -> None:
     await interaction.response.defer(ephemeral=True, thinking=True)
     try:
-        sheets = await registry.get_available_sheets()
-        spreadsheet = next((item for item in sheets if item.spreadsheet_id == sheet), None)
-        if spreadsheet is None:
-            await send_response(interaction, "시트를 목록에서 골라 주세요.", ephemeral=True)
-            return
-        valid = {value for value, _ in await registry.get_character_tab_choices(sheet)}
-        selected = list(dict.fromkeys(value for value in (character1, character2, character3, character4, character5) if value))
-        if not selected or any(value not in valid for value in selected):
-            await send_response(interaction, "캐릭터는 선택한 시트의 탭 목록에서 골라 주세요. 첫 번째 캐릭터는 꼭 선택해야 해요.", ephemeral=True)
-            return
-        await registry.add_user_character_selections(interaction.user.id, sheet, selected)
-        names = [value.partition("|")[2] for value in selected]
-        await send_response(interaction, f"**{spreadsheet.title}**에서 {', '.join(names)} 캐릭터를 등록했어요!", ephemeral=True)
+        await show_character_manager(interaction, interaction.user.id)
     except SheetError as exc:
-        await send_response(interaction, str(exc), ephemeral=True)
+        await interaction.edit_original_response(content=str(exc), view=None)
     except Exception as exc:
-        print(f"Character registration failed ({type(exc).__name__}).")
-        await send_response(interaction, "캐릭터를 등록하지 못했어요. 잠시 후 다시 시도해 주세요!", ephemeral=True)
-
-
-@bot.tree.command(name="캐릭터목록", description="내가 등록한 캐릭터를 보여드려요!")
-@app_commands.guild_only()
-async def list_characters(interaction: discord.Interaction) -> None:
-    await interaction.response.defer(ephemeral=True, thinking=True)
-    try:
-        selected = await registry.get_user_character_selection(interaction.user.id)
-        if not selected:
-            await send_response(interaction, "아직 등록한 캐릭터가 없어요! `/캐릭터등록`에서 시트와 캐릭터를 골라 주세요.", ephemeral=True)
-            return
-        selected_set = set(selected)
-        sheets = await registry.get_available_sheets()
-        lines = []
-        for sheet in sheets:
-            characters = [tab for tab in sheet.tabs if f"{sheet.spreadsheet_id}|{tab}" in selected_set]
-            if characters:
-                lines.append(f"**{sheet.title}**\n{', '.join(characters)}")
-        message = "\n\n".join(lines)
-        if not message:
-            message = "등록된 캐릭터를 시트에서 찾지 못했어요. `/캐릭터등록`을 다시 진행해 주세요!"
-        await send_response(interaction, message[:1900] + ("…" if len(message) > 1900 else ""), ephemeral=True)
-    except SheetError as exc:
-        await send_response(interaction, str(exc), ephemeral=True)
-
-
-@bot.tree.command(name="캐릭터리셋", description="내가 기억해 둔 캐릭터 목록을 비워요!")
-@app_commands.guild_only()
-async def reset_characters(interaction: discord.Interaction) -> None:
-    cleared = await registry.clear_user_character_selections(interaction.user.id)
-    message = "기억하고 있던 캐릭터 목록을 비웠어요. 다시 사용하려면 `/캐릭터등록`으로 등록해 주세요!" if cleared else "비울 캐릭터 목록이 없어요."
-    await send_response(interaction, message, ephemeral=True)
+        print(f"Character manager failed ({type(exc).__name__}).")
+        await interaction.edit_original_response(content="캐릭터 목록을 불러오지 못했어요. 잠시 후 다시 시도해 주세요.", view=None)
 
 
 async def sync_guild_commands(guild: discord.Guild) -> None:

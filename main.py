@@ -7903,6 +7903,31 @@ async def send_chat_response(message: discord.Message, content: str, *, flat: bo
     await message.channel.send(content, allowed_mentions=allowed_mentions)
 
 
+def parse_chat_choice_request(request_text: str) -> list[str] | None:
+    marker = re.search(
+        r"골라\s*(?:줘(?:요)?|주세요|줄래(?:요)?|주실래요?|줄\s*수\s*있(?:어|나요)(?:요)?)",
+        request_text,
+    )
+    if marker is None:
+        return None
+
+    # The choice list is the comma-separated text immediately before the request.
+    # Ignore a trailing phrase such as "중에 하나" and any sentence before the list.
+    choice_text = request_text[:marker.start()]
+    choice_text = re.split(r"[\n.!?！？;；:：]", choice_text)[-1].strip()
+    choice_text = re.sub(
+        r"\s*중(?:에서|에)?\s*(?:(?:하나|한\s*개)(?:를|만)?\s*)?$",
+        "",
+        choice_text,
+    ).strip()
+    choices = [
+        item.strip().strip("\"'“”‘’「」『』")
+        for item in re.split(r"[,，、]", choice_text)
+        if item.strip().strip("\"'“”‘’「」『』")
+    ]
+    return choices if len(choices) >= 2 else None
+
+
 async def on_chat_rere_request(message: discord.Message) -> None:
     if message.author.bot or message.webhook_id is not None or message.guild is None:
         return
@@ -7910,16 +7935,18 @@ async def on_chat_rere_request(message: discord.Message) -> None:
     prefix = re.match(r"^레레야(?=$|[\s,，.!?！？~…])", content, re.IGNORECASE)
     if prefix is None:
         return
-    request = content[prefix.end():].casefold()
+    request_text = content[prefix.end():]
+    request = request_text.casefold()
     wants_fortune = "운세" in request
     wants_cheer = "응원" in request
+    choices = parse_chat_choice_request(request_text)
     dice_match = re.search(r"\d+\s*d\s*\d+", request)
     dice_expression = ""
     if dice_match is not None:
         expression_match = re.match(r"[0-9d+*/()\-\s]+", request[dice_match.start():])
         if expression_match is not None:
             dice_expression = expression_match.group(0).strip().rstrip("+-*/")
-    if not wants_fortune and not wants_cheer and not dice_expression:
+    if not wants_fortune and not wants_cheer and not dice_expression and choices is None:
         return
     try:
         if wants_fortune:
@@ -7928,6 +7955,9 @@ async def on_chat_rere_request(message: discord.Message) -> None:
         if wants_cheer:
             response, flat = select_cheer_response()
             await send_chat_response(message, response, flat=flat)
+        if choices is not None:
+            response = f"레레가 고른 건, **[{random.choice(choices)}]** 예요!"
+            await send_chat_response(message, response, flat=False)
         if dice_expression:
             try:
                 await send_chat_response(message, format_dice_roll_result(dice_expression), flat=False)

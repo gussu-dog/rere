@@ -3442,6 +3442,8 @@ def render_combat_session(session: CombatSession, prompt: str | None = None) -> 
             enemy = "\n상대: 꿈꾸는 고치 · 2인 이상 · 상태이상 면역\n고치 3라운드 후 부화 · 총 12라운드 생존\n요정 장난 30% 추가 등장"
         guide = "A팀 또는 B팀 참여 버튼을 눌러 캐릭터를 선택해 주세요." if session.mode == "팀전" else "참여 버튼을 눌러 캐릭터를 선택해 주세요."
         body = f"모의전투 모집 중 · {session.mode}\n참가자 {players}/8{enemy}\n{roster}\n\n{guide}"
+        if prompt:
+            body += f"\n\n{prompt}"
         return f"```text\n{body}\n```"
 
     current = session.participants[session.turn_index]
@@ -4852,7 +4854,7 @@ async def apply_combat_fumble_damage(session: CombatSession, member: CombatParti
 
 
 class CombatLobbyView(discord.ui.View):
-    def __init__(self, session: CombatSession) -> None:
+    def __init__(self, session: CombatSession, *, starting: bool = False) -> None:
         super().__init__(timeout=None)
         self.session = session
         if session.mode == "팀전":
@@ -4865,6 +4867,12 @@ class CombatLobbyView(discord.ui.View):
 
                 button.callback = join_team
                 self.add_item(button)
+        if starting:
+            self.start_button.label = "전투 준비 중"
+            self.start_button.emoji = None
+            for item in self.children:
+                if isinstance(item, discord.ui.Button):
+                    item.disabled = True
 
     @discord.ui.button(label="참여", style=discord.ButtonStyle.primary)
     async def join_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -4901,6 +4909,23 @@ class CombatLobbyView(discord.ui.View):
             await interaction.response.send_message("모집을 연 사람만 전투를 시작할 수 있어요.", ephemeral=True)
             return
         await interaction.response.defer()
+        loading_view_active = False
+
+        async def restore_lobby_view() -> None:
+            nonlocal loading_view_active
+            if not loading_view_active:
+                return
+            if combat_sessions.get(session.channel_id) is session and session.phase == "lobby":
+                try:
+                    await edit_combat_message(
+                        session,
+                        content=render_combat_session(session),
+                        view=CombatLobbyView(session),
+                    )
+                except (discord.HTTPException, RuntimeError) as exc:
+                    print(f"Combat lobby restore failed ({type(exc).__name__}).")
+            loading_view_active = False
+
         try:
             async with session.lock:
                 if combat_sessions.get(session.channel_id) is not session or session.phase != "lobby":
@@ -4914,6 +4939,15 @@ class CombatLobbyView(discord.ui.View):
                 if player_count < minimum:
                     await interaction.followup.send(f"전투를 시작하려면 캐릭터가 {minimum}명 이상 참가해야 해요.", ephemeral=True)
                     return
+                loading_view_active = True
+                await edit_combat_message(
+                    session,
+                    content=render_combat_session(
+                        session,
+                        "전투 준비 중 · 캐릭터 시트와 프로필 사진을 확인하고 있어요. 잠시만 기다려 주세요.",
+                    ),
+                    view=CombatLobbyView(session, starting=True),
+                )
                 await registry.refresh_character_avatars(
                     [member.avatar_reference or member.character_value
                      for member in session.participants if not member.enemy_id]
@@ -4937,12 +4971,14 @@ class CombatLobbyView(discord.ui.View):
                                if not member.enemy_id]
                 magic_values = await asyncio.gather(*(registry.get_combat_magic_points(member.character_value) for member in magic_users))
                 if any(value is None for value in magic_values):
+                    await restore_lobby_view()
                     await interaction.followup.send("현재 마력을 읽지 못했어요. 시트의 마력 현재값을 확인한 뒤 다시 시작해 주세요.", ephemeral=True)
                     return
                 magic_by_member = {id(member): value for member, value in zip(magic_users, magic_values)}
                 sane_players = [member for member in session.participants if not member.enemy_id]
                 sanity_values = await asyncio.gather(*(registry.get_skill_value(member.character_value, "이성") for member in sane_players))
                 if any(value is None for value in sanity_values):
+                    await restore_lobby_view()
                     await interaction.followup.send("광기 판정에 필요한 현재 이성 값을 읽지 못했어요. 시트를 확인하고 다시 시작해 주세요.", ephemeral=True)
                     return
                 starting_sanities = {id(member): value for member, value in zip(sane_players, sanity_values)}
@@ -4951,6 +4987,7 @@ class CombatLobbyView(discord.ui.View):
                     fog_players = [member for member in session.participants if not member.enemy_id]
                     spirit_values = await asyncio.gather(*(combat_skill_value(member, "정신") for member in fog_players))
                     if any(value is None for value in spirit_values):
+                        await restore_lobby_view()
                         await interaction.followup.send("정신 판정 값을 읽지 못했어요. 시트를 확인하고 다시 시작해 주세요.", ephemeral=True)
                         return
                     spirits = {id(member): value for member, value in zip(fog_players, spirit_values)}
@@ -4959,6 +4996,7 @@ class CombatLobbyView(discord.ui.View):
                     if strength is None or constitution is None or size is None
                 ]
                 if missing_health:
+                    await restore_lobby_view()
                     await interaction.followup.send(
                         "근력·건강·크기 값을 읽지 못했어요: " + ", ".join(missing_health), ephemeral=True
                     )
@@ -5042,6 +5080,7 @@ class CombatLobbyView(discord.ui.View):
                 session.initiative_logs.clear()
         except Exception as exc:
             print(f"Combat start failed ({type(exc).__name__}).")
+            await restore_lobby_view()
             await interaction.followup.send("캐릭터 시트에서 민첩·근력·건강·크기 값을 읽지 못했어요. 잠시 후 다시 시도해 주세요.", ephemeral=True)
 
     @discord.ui.button(label="모집 취소", style=discord.ButtonStyle.secondary, emoji="✖️")

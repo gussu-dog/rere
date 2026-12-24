@@ -2667,7 +2667,10 @@ def render_messenger_message_png(character_value: str, message: str) -> bytes | 
     text_height = text_bbox[3] - text_bbox[1]
     bubble_height = max(34 * render_scale, math.ceil(text_height + padding_y * 2))
     text_y = bubble_top + round((bubble_height - text_height) / 2) - text_bbox[1]
-    width = bubble_right + 6 * render_scale
+    # Keep every bubble attachment the same width. Discord may expand narrow
+    # images to the available chat width on mobile, so transparent space on
+    # the right keeps the visible bubble compact and left-aligned.
+    width = 400 * render_scale
     height = bubble_top + bubble_height + 6 * render_scale
     text_color = "#30302d"
     image = Image.new("RGBA", (width, height), (0, 0, 0, 0))

@@ -7717,15 +7717,16 @@ def weighted_choice(candidates: list[tuple[str, int]]) -> str:
     return candidates[-1][0]
 
 
-@bot.tree.command(name="응원", description="레레가 응원할게요!")
-async def cheer(interaction: discord.Interaction) -> None:
+def select_cheer_response() -> tuple[str, bool]:
     if random.random() < 0.10:
-        message = random.choice(FLAT_CHEER_MESSAGES)
-        if await send_flat_response(interaction, message):
-            return
-        await send_response(interaction, message)
-        return
-    await send_response(interaction, random.choice(CHEER_MESSAGES))
+        return random.choice(FLAT_CHEER_MESSAGES), True
+    return random.choice(CHEER_MESSAGES), False
+
+
+def select_fortune_response() -> tuple[str, bool]:
+    if random.random() < 0.10:
+        return random.choice(FLAT_FORTUNE_MESSAGES), True
+    return random.choice(FORTUNES), False
 
 
 @bot.tree.command(name="선택", description="쉼표로 나눠서 말해주면 하나를 골라줄게요!")
@@ -7871,15 +7872,46 @@ async def secret_roll_dice(interaction: discord.Interaction, expression: str) ->
     await roll_dice_command(interaction, expression, ephemeral=True)
 
 
-@bot.tree.command(name="운세", description="오늘의 운세")
-async def fortune(interaction: discord.Interaction) -> None:
-    if random.random() < 0.10:
-        message = random.choice(FLAT_FORTUNE_MESSAGES)
-        if await send_flat_response(interaction, message):
-            return
-        await send_response(interaction, message)
+async def send_chat_response(message: discord.Message, content: str, *, flat: bool = False) -> None:
+    if flat:
+        channel = message.channel
+        thread = channel if isinstance(channel, discord.Thread) else None
+        if thread is not None:
+            channel = thread.parent or await bot.fetch_channel(thread.parent_id)
+        if isinstance(channel, (discord.TextChannel, discord.ForumChannel, discord.VoiceChannel, discord.StageChannel)):
+            try:
+                webhook = await get_flat_webhook(channel)
+                options: dict[str, Any] = {"username": FLAT_DISPLAY_NAME}
+                if thread is not None:
+                    options["thread"] = thread
+                await webhook.send(content, allowed_mentions=discord.AllowedMentions.none(), **options)
+                return
+            except discord.HTTPException as exc:
+                print(f"Flat chat response failed ({type(exc).__name__}).")
+    await message.channel.send(content, allowed_mentions=discord.AllowedMentions.none())
+
+
+async def on_chat_rere_request(message: discord.Message) -> None:
+    if message.author.bot or message.webhook_id is not None or message.guild is None:
         return
-    await send_response(interaction, random.choice(FORTUNES))
+    content = message.content.strip()
+    prefix = re.match(r"^레레야(?=$|[\s,，.!?！？~…])", content, re.IGNORECASE)
+    if prefix is None:
+        return
+    request = content[prefix.end():].casefold()
+    wants_fortune = "운세" in request
+    wants_cheer = "응원" in request
+    if not wants_fortune and not wants_cheer:
+        return
+    try:
+        if wants_fortune:
+            response, flat = select_fortune_response()
+            await send_chat_response(message, response, flat=flat)
+        if wants_cheer:
+            response, flat = select_cheer_response()
+            await send_chat_response(message, response, flat=flat)
+    except (discord.Forbidden, discord.HTTPException) as exc:
+        print(f"Chat request response failed ({type(exc).__name__}).")
 
 
 CharacterManagerEntry = tuple[str, str, str]
@@ -8310,6 +8342,7 @@ whispers.install(bot, registry.selections_path.parent)
 mafia_game.install(bot, registry)
 forum_warm_complete = forum_search.install(bot, registry.selections_path.parent)
 image_gallery.install(bot, registry.selections_path.parent, forum_warm_complete)
+bot.add_listener(on_chat_rere_request, "on_message")
 kitchen.bind(globals())
 
 if __name__ == "__main__":

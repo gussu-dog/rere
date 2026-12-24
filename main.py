@@ -299,6 +299,7 @@ class CachedSkillData:
     expires_at: float
     weapons: list[CombatWeapon] = field(default_factory=list)
     magic_points: int | None = None
+    autocomplete_invested_points: dict[str, int] = field(default_factory=dict)
 
 
 def _xlsx_local_name(tag: str) -> str:
@@ -707,7 +708,31 @@ class SheetRegistry:
             return []
         # Autocomplete must reflect this character sheet only. Adding every
         # standard skill here exposed skills the sheet does not actually use.
-        return sorted((skill for skill, value in data.values.items() if value > 0), key=str.casefold)
+        characteristic_keys = {normalize_skill_lookup_key(name) for name in CHARACTERISTIC_NAMES}
+        priority_points = data.invested_points if data.invested_points is not None else data.autocomplete_invested_points
+        invested_keys = {
+            normalize_skill_lookup_key(name)
+            for name, points in priority_points.items()
+            if points > 0
+        }
+        values_by_key = {normalize_skill_lookup_key(name): value for name, value in data.values.items()}
+        base_values_by_key = {normalize_skill_lookup_key(name): value for name, value in SKILL_BASE_VALUES.items()}
+        cthulhu_mythos_key = normalize_skill_lookup_key("크툴루 신화")
+
+        def priority(skill: str) -> tuple[int, str]:
+            normalized = normalize_skill_lookup_key(skill)
+            base_name = skill.split("|", 1)[0].strip()
+            base_key = normalize_skill_lookup_key(base_name)
+            if base_key in characteristic_keys:
+                rank = 0
+            elif normalized in invested_keys:
+                rank = 1
+            else:
+                default_value = base_values_by_key.get(base_key, 0 if base_key == cthulhu_mythos_key else 20)
+                rank = 1 if values_by_key.get(normalized, 0) > default_value else 2
+            return rank, skill.casefold()
+
+        return sorted((skill for skill, value in data.values.items() if value > 0), key=priority)
 
     async def get_skill_value(self, character_value: str, skill_name: str) -> int | None:
         data = await self._get_skill_data(character_value)
@@ -771,10 +796,9 @@ class SheetRegistry:
             params = [("valueRenderOption", "FORMATTED_VALUE"), *(('ranges', item) for item in ranges), ("key", self.api_key)]
             root = await self._get_json(url, params)
             value_ranges = root.get("valueRanges", [])
-            invested_points: dict[str, int] | None = None
+            invested_points = None if use_sorted_table else self._parse_invested_points(value_ranges)
+            autocomplete_invested_points = self._parse_sorted_table_skill_invested_points(value_ranges) if use_sorted_table else {}
             values = self._parse_sorted_table_skill_values(value_ranges) if use_sorted_table else self._parse_skill_values(value_ranges)
-            if not use_sorted_table:
-                invested_points = self._parse_invested_points(value_ranges)
             values.update({key: value for key, value in self._parse_characteristics(value_ranges, use_sorted_table).items() if not has_casefold_key(values, key)})
             sanity_value = self._parse_sanity_value(value_ranges)
             if sanity_value is not None and not has_casefold_key(values, "이성"):
@@ -783,7 +807,8 @@ class SheetRegistry:
             occupation = self._parse_occupation(value_ranges)
             weapons = self._parse_combat_weapons(value_ranges, use_sorted_table)
             cached = CachedSkillData(values, invested_points, emote_key, occupation, time.monotonic() + 60, weapons,
-                                     magic_points=self._parse_current_magic_points(value_ranges))
+                                     magic_points=self._parse_current_magic_points(value_ranges),
+                                     autocomplete_invested_points=autocomplete_invested_points)
             self._skill_cache[cache_key] = cached
             return cached
 
@@ -955,6 +980,69 @@ class SheetRegistry:
         else:
             # The lower custom-skill area reuses the main table's columns but may omit its header.
             add_rows(additional_rows, 0, column_pairs, skip_zero=True)
+        return result
+
+    @classmethod
+    def _parse_sorted_table_skill_invested_points(cls, value_ranges: list[dict[str, Any]]) -> dict[str, int]:
+        result: dict[str, int] = {}
+
+        def find_skill_columns(rows: list[list[str]]) -> tuple[int | None, list[tuple[int, int | None, int]]]:
+            for index, row in enumerate(rows):
+                name_indices = [column for column, cell in enumerate(row) if cell.strip().startswith("기능 이름")]
+                base_indices = [column for column, cell in enumerate(row) if cell.strip() in {"기본", "기본치"}]
+                final_indices = [column for column, cell in enumerate(row) if cell.strip() == "최종"]
+                pairs = []
+                for name_index in name_indices:
+                    next_name_index = min((other for other in name_indices if other > name_index), default=len(row))
+                    final_index = next((value for value in final_indices if name_index < value < next_name_index), None)
+                    if final_index is None:
+                        continue
+                    base_index = next((value for value in base_indices if name_index < value < final_index), None)
+                    pairs.append((name_index, base_index, final_index))
+                if pairs:
+                    return index, pairs
+            return None, []
+
+        main_rows = cls._range_rows(value_ranges, 3)
+        header_index, column_pairs = find_skill_columns(main_rows)
+        if header_index is None or not column_pairs:
+            return result
+
+        def add_rows(rows: list[list[str]], start_index: int, pairs: list[tuple[int, int | None, int]]) -> None:
+            for cells in rows[start_index:]:
+                for name_index, base_index, final_index in pairs:
+                    if max(name_index, final_index, base_index or 0) >= len(cells):
+                        continue
+                    name = cells[name_index].strip()
+                    if not name or "선택" in name:
+                        continue
+                    final_value = parse_int(cells[final_index])
+                    if final_value is None:
+                        continue
+                    if base_index is None:
+                        base_name = name.split(":", 1)[0].strip()
+                        base_value = next((
+                            value for skill, value in SKILL_BASE_VALUES.items()
+                            if normalize_skill_lookup_key(skill) == normalize_skill_lookup_key(base_name)
+                        ), 0)
+                    else:
+                        base_value = parse_int(cells[base_index]) or 0
+                    investment = max(0, final_value - base_value)
+                    if investment <= 0:
+                        continue
+                    separator = name.find(":")
+                    if 0 < separator < len(name) - 1:
+                        name = f"{name[:separator]} | {name[separator + 1:]}"
+                    add_investment(result, name, investment)
+
+        add_rows(main_rows, header_index + 1, column_pairs)
+
+        additional_rows = cls._range_rows(value_ranges, 4)
+        additional_header, additional_pairs = find_skill_columns(additional_rows)
+        if additional_pairs:
+            add_rows(additional_rows, (additional_header or 0) + 1, additional_pairs)
+        else:
+            add_rows(additional_rows, 0, column_pairs)
         return result
 
     @classmethod

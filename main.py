@@ -1371,6 +1371,7 @@ async def get_character_pool_webhook(
     channel: discord.TextChannel | discord.ForumChannel | discord.VoiceChannel | discord.StageChannel,
     *,
     character_value: str,
+    source_name: str,
     avatar: bytes,
 ) -> tuple[discord.Webhook, MessageWebhookPoolSlot, bool]:
     await load_message_webhook_pool_state()
@@ -1383,19 +1384,31 @@ async def get_character_pool_webhook(
             valid_slots.append(slot)
             used_numbers.add(slot.slot_number)
 
-    # Recover pool webhooks by their numbered names if the local state file was lost.
+    # Recover old numbered slots and source-named webhooks if local state was lost.
+    source_names = {sheet.title[:80] for sheet in await registry.get_available_sheets()}
+    known_webhook_ids = {slot.webhook_id for slot in valid_slots}
     for webhook in webhooks.values():
-        if not webhook.name.startswith(MESSAGE_CHARACTER_WEBHOOK_PREFIX):
+        if webhook.id in known_webhook_ids:
             continue
-        suffix = webhook.name.removeprefix(MESSAGE_CHARACTER_WEBHOOK_PREFIX)
-        try:
-            slot_number = int(suffix)
-        except ValueError:
+        if webhook.name.startswith(MESSAGE_CHARACTER_WEBHOOK_PREFIX):
+            suffix = webhook.name.removeprefix(MESSAGE_CHARACTER_WEBHOOK_PREFIX)
+            try:
+                slot_number = int(suffix)
+            except ValueError:
+                continue
+        elif webhook.name in source_names:
+            slot_number = next(
+                (number for number in range(1, MESSAGE_CHARACTER_WEBHOOK_POOL_SIZE + 1)
+                 if number not in used_numbers),
+                0,
+            )
+        else:
             continue
         if not 1 <= slot_number <= MESSAGE_CHARACTER_WEBHOOK_POOL_SIZE or slot_number in used_numbers:
             continue
         valid_slots.append(MessageWebhookPoolSlot(slot_number, webhook.id))
         used_numbers.add(slot_number)
+        known_webhook_ids.add(webhook.id)
     slots[:] = valid_slots
 
     character_key = character_value.casefold()
@@ -1403,6 +1416,9 @@ async def get_character_pool_webhook(
     slot = next((item for item in slots if item.character_key == character_key), None)
     if slot is not None:
         webhook = webhooks[slot.webhook_id]
+        if webhook.name != source_name[:80]:
+            webhook = await webhook.edit(name=source_name[:80], reason="웹후크 프로필에 시트 출처 표시")
+            webhooks[webhook.id] = webhook
         avatar_changed = slot.avatar_hash != avatar_hash or webhook.avatar is None
         slot.last_used = time.time()
         return webhook, slot, avatar_changed
@@ -1411,7 +1427,7 @@ async def get_character_pool_webhook(
     if slot is not None:
         webhook = webhooks[slot.webhook_id]
         webhook = await webhook.edit(
-            name=f"{MESSAGE_CHARACTER_WEBHOOK_PREFIX}{slot.slot_number:02d}",
+            name=source_name[:80],
             avatar=avatar,
             reason="캐릭터 웹훅 슬롯 배정",
         )
@@ -1426,9 +1442,8 @@ async def get_character_pool_webhook(
         None,
     )
     if free_slot_number is not None:
-        webhook_name = f"{MESSAGE_CHARACTER_WEBHOOK_PREFIX}{free_slot_number:02d}"
         webhook = await channel.create_webhook(
-            name=webhook_name,
+            name=source_name[:80],
             avatar=avatar,
             reason="등록 캐릭터 메시지용 웹훅 풀",
         )
@@ -1441,9 +1456,8 @@ async def get_character_pool_webhook(
 
     slot = min(slots, key=lambda item: item.last_used)
     webhook = webhooks[slot.webhook_id]
-    webhook_name = f"{MESSAGE_CHARACTER_WEBHOOK_PREFIX}{slot.slot_number:02d}"
     webhook = await webhook.edit(
-        name=webhook_name,
+        name=source_name[:80],
         avatar=avatar,
         reason="오래 사용하지 않은 캐릭터 웹훅 재사용",
     )
@@ -1488,6 +1502,7 @@ async def send_character_message_webhook(
     thread: discord.Thread | None,
     character_value: str,
     character_name: str,
+    source_name: str,
     avatar: bytes,
     bubble: bytes,
     registered_character: bool,
@@ -1499,7 +1514,7 @@ async def send_character_message_webhook(
         if registered_character:
             try:
                 webhook, slot, avatar_update_after_send = await get_character_pool_webhook(
-                    channel, character_value=character_value, avatar=avatar
+                    channel, character_value=character_value, source_name=source_name, avatar=avatar
                 )
             except discord.HTTPException as exc:
                 if exc.code != 30007:
@@ -7517,6 +7532,7 @@ async def messenger_message(
     try:
         selected = None
         registered_reference = None
+        registered_source_name = ""
         character_name = entered_character
         if " | " in entered_character:
             try:
@@ -7531,6 +7547,11 @@ async def messenger_message(
                     await interaction.edit_original_response(content="등록된 캐릭터를 시트에서 찾지 못했어요. 이름을 직접 입력해 주세요.")
                     return
                 _sheet_id, character_name = resolved
+                sheets = await registry.get_available_sheets()
+                registered_source_name = next(
+                    (sheet.title for sheet in sheets if sheet.spreadsheet_id == _sheet_id),
+                    "등록 시트",
+                )
                 registered_reference = f"{_sheet_id}|{character_name}"
         character_value = selected or entered_character
         avatar_png = registry.get_character_avatar(registered_reference)
@@ -7590,6 +7611,7 @@ async def messenger_message(
             thread=thread,
             character_value=character_value,
             character_name=character_name,
+            source_name=registered_source_name,
             avatar=avatar_png,
             bubble=bubble_png,
             registered_character=registered_reference is not None,

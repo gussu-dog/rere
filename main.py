@@ -2619,6 +2619,140 @@ def messenger_bubble_color(character_value: str) -> tuple[int, int, int]:
     return tuple(round(base * 0.90 + channel * 0.10) for base, channel in zip(ivory, avatar_color))
 
 
+_MESSENGER_CUSTOM_EMOJI_PATTERN = re.compile(r"<(a?):([A-Za-z0-9_]{2,32}):(\d+)>")
+_MESSENGER_TWEMOJI_BASE_URL = "https://cdn.jsdelivr.net/gh/jdecked/twemoji@17.0.3/assets/72x72"
+_MESSENGER_EMOJI_CACHE: dict[str, bytes] = {}
+_MESSENGER_EMOJI_CACHE_LIMIT = 128
+_MESSENGER_THOUGHT_PATTERN = re.compile(r"oO\((.*)\)", re.DOTALL)
+
+
+def parse_messenger_message_style(message: str) -> tuple[str, bool]:
+    match = _MESSENGER_THOUGHT_PATTERN.fullmatch(message.strip())
+    if match is None:
+        return message, False
+    return match.group(1).strip(), True
+
+
+def _is_messenger_emoji_base(char: str) -> bool:
+    codepoint = ord(char)
+    return (
+        0x1F000 <= codepoint <= 0x1FAFF
+        or 0x2600 <= codepoint <= 0x27BF
+        or 0x1F1E6 <= codepoint <= 0x1F1FF
+        or codepoint in {
+            0x00A9, 0x00AE, 0x203C, 0x2049, 0x2122, 0x2139, 0x24C2,
+            0x3030, 0x303D, 0x3297, 0x3299,
+        }
+    )
+
+
+def _messenger_emoji_cluster_at(text: str, start: int) -> str | None:
+    if start >= len(text):
+        return None
+
+    char = text[start]
+    codepoint = ord(char)
+    if char in "#*0123456789":
+        end = start + 1
+        if end < len(text) and text[end] == "\ufe0f":
+            end += 1
+        if end < len(text) and text[end] == "\u20e3":
+            return text[start:end + 1]
+
+    if not _is_messenger_emoji_base(char):
+        return None
+
+    end = start + 1
+    if 0x1F1E6 <= codepoint <= 0x1F1FF and end < len(text) and 0x1F1E6 <= ord(text[end]) <= 0x1F1FF:
+        end += 1
+
+    def consume_modifiers(position: int) -> int:
+        while position < len(text):
+            current = ord(text[position])
+            if current in {0xFE0E, 0xFE0F, 0x20E3} or 0x1F3FB <= current <= 0x1F3FF or 0xE0020 <= current <= 0xE007F:
+                position += 1
+            else:
+                break
+        return position
+
+    end = consume_modifiers(end)
+    while end + 1 < len(text) and text[end] == "\u200d" and _is_messenger_emoji_base(text[end + 1]):
+        end = consume_modifiers(end + 2)
+    return text[start:end]
+
+
+def messenger_emoji_asset_urls(message: str) -> dict[str, str]:
+    urls: dict[str, str] = {}
+    position = 0
+    while position < len(message):
+        custom = _MESSENGER_CUSTOM_EMOJI_PATTERN.match(message, position)
+        if custom:
+            token = custom.group(0)
+            extension = "gif" if custom.group(1) else "png"
+            urls[token] = f"https://cdn.discordapp.com/emojis/{custom.group(3)}.{extension}?size=128&quality=lossless"
+            position = custom.end()
+            continue
+
+        emoji = _messenger_emoji_cluster_at(message, position)
+        if emoji:
+            codepoints = "-".join(f"{ord(char):x}" for char in emoji if ord(char) not in {0xFE0E, 0xFE0F})
+            if codepoints:
+                urls[emoji] = f"{_MESSENGER_TWEMOJI_BASE_URL}/{codepoints}.png"
+            position += len(emoji)
+            continue
+        position += 1
+    return urls
+
+
+def _normalize_messenger_emoji(data: bytes) -> bytes | None:
+    if Image is None:
+        return None
+    try:
+        with Image.open(io.BytesIO(data)) as source:
+            source.seek(0)
+            emoji = source.convert("RGBA")
+            emoji.thumbnail((72, 72), Image.Resampling.LANCZOS)
+            output = io.BytesIO()
+            emoji.save(output, format="PNG", optimize=True)
+            return output.getvalue()
+    except (OSError, ValueError):
+        return None
+
+
+async def load_messenger_emoji_images(message: str) -> dict[str, bytes]:
+    requests = messenger_emoji_asset_urls(message)
+    if not requests:
+        return {}
+
+    session = await registry._get_session()
+    semaphore = asyncio.Semaphore(4)
+
+    async def load(url: str) -> bytes | None:
+        cached = _MESSENGER_EMOJI_CACHE.get(url)
+        if cached is not None:
+            return cached
+        async with semaphore:
+            try:
+                async with session.get(url, timeout=aiohttp.ClientTimeout(total=4)) as response:
+                    if response.status != 200 or (response.content_length and response.content_length > 1_000_000):
+                        return None
+                    raw = await response.read()
+                if len(raw) > 1_000_000:
+                    return None
+                normalized = await asyncio.to_thread(_normalize_messenger_emoji, raw)
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+                return None
+        if normalized is not None:
+            _MESSENGER_EMOJI_CACHE[url] = normalized
+            if len(_MESSENGER_EMOJI_CACHE) > _MESSENGER_EMOJI_CACHE_LIMIT:
+                _MESSENGER_EMOJI_CACHE.pop(next(iter(_MESSENGER_EMOJI_CACHE)))
+        return normalized
+
+    unique_urls = list(dict.fromkeys(requests.values()))[:24]
+    loaded = dict(zip(unique_urls, await asyncio.gather(*(load(url) for url in unique_urls))))
+    return {token: loaded[url] for token, url in requests.items() if loaded.get(url) is not None}
+
+
 def render_messenger_avatar_png(character_value: str, character_name: str) -> bytes | None:
     if Image is None or ImageDraw is None or ImageFont is None or resolve_combat_font_path() is None:
         return None
@@ -2632,41 +2766,96 @@ def render_messenger_avatar_png(character_value: str, character_name: str) -> by
     return output.getvalue()
 
 
-def render_messenger_message_png(character_value: str, message: str) -> bytes | None:
+def render_messenger_message_png(
+    character_value: str,
+    message: str,
+    emoji_images: dict[str, bytes] | None = None,
+    thought_bubble: bool = False,
+) -> bytes | None:
     if Image is None or ImageDraw is None or ImageFont is None or resolve_combat_font_path() is None:
         return None
 
     render_scale = 2
-    bubble_left = 6 * render_scale
-    max_text_width = 360 * render_scale
+    bubble_left = (24 if thought_bubble else 6) * render_scale
+    max_text_width = (330 if thought_bubble else 360) * render_scale
     text_font = combat_image_font(16 * render_scale)
     measure = ImageDraw.Draw(Image.new("RGB", (1, 1)))
-    padding_x, padding_y = 12 * render_scale, 8 * render_scale
-
-    lines: list[str] = []
-    for paragraph in message.splitlines() or [""]:
-        if not paragraph:
-            lines.append("")
+    padding_x, padding_y = ((16, 12) if thought_bubble else (12, 8))
+    padding_x *= render_scale
+    padding_y *= render_scale
+    emoji_size = 18 * render_scale
+    emoji_images = emoji_images or {}
+    emoji_bitmaps: dict[str, Any] = {}
+    for token, data in emoji_images.items():
+        try:
+            with Image.open(io.BytesIO(data)) as source:
+                source.seek(0)
+                emoji = source.convert("RGBA")
+                emoji.thumbnail((emoji_size, emoji_size), Image.Resampling.LANCZOS)
+                canvas = Image.new("RGBA", (emoji_size, emoji_size), (0, 0, 0, 0))
+                canvas.alpha_composite(emoji, ((emoji_size - emoji.width) // 2, (emoji_size - emoji.height) // 2))
+                emoji_bitmaps[token] = canvas
+        except (OSError, ValueError):
             continue
-        line = ""
-        for char in paragraph:
-            if line and measure.textlength(line + char, font=text_font) > max_text_width:
-                lines.append(line)
-                line = char
-            else:
-                line += char
-        lines.append(line)
 
-    longest_line = max((measure.textlength(line, font=text_font) for line in lines), default=0)
+    units: list[tuple[str, str]] = []
+    position = 0
+    while position < len(message):
+        custom = _MESSENGER_CUSTOM_EMOJI_PATTERN.match(message, position)
+        if custom:
+            token = custom.group(0)
+            if token in emoji_bitmaps:
+                units.append(("emoji", token))
+            else:
+                units.extend(("text", char) for char in token)
+            position = custom.end()
+            continue
+        emoji = _messenger_emoji_cluster_at(message, position)
+        if emoji:
+            if emoji in emoji_bitmaps:
+                units.append(("emoji", emoji))
+            else:
+                units.extend(("text", char) for char in emoji)
+            position += len(emoji)
+            continue
+        char = message[position]
+        if char == "\r" and position + 1 < len(message) and message[position + 1] == "\n":
+            position += 1
+            char = "\n"
+        units.append(("newline" if char == "\n" else "text", char))
+        position += 1
+
+    lines: list[list[tuple[str, str]]] = []
+    line: list[tuple[str, str]] = []
+    line_width = 0.0
+    for kind, value in units:
+        if kind == "newline":
+            lines.append(line)
+            line = []
+            line_width = 0.0
+            continue
+        unit_width = emoji_size if kind == "emoji" else measure.textlength(value, font=text_font)
+        if line and line_width + unit_width > max_text_width:
+            lines.append(line)
+            line = []
+            line_width = 0.0
+        line.append((kind, value))
+        line_width += unit_width
+    lines.append(line)
+
+    line_widths = [sum(emoji_size if kind == "emoji" else measure.textlength(value, font=text_font)
+                       for kind, value in line) for line in lines]
+    longest_line = max(line_widths, default=0)
     bubble_width = max(70 * render_scale, min(max_text_width + padding_x * 2,
                                                 math.ceil(longest_line + padding_x * 2)))
     bubble_right = bubble_left + bubble_width
     bubble_top = 2 * render_scale
-    message_text = "\n".join(lines)
-    text_bbox = measure.multiline_textbbox((0, 0), message_text, font=text_font, spacing=3 * render_scale)
+    text_bbox = measure.textbbox((0, 0), "한Ag", font=text_font)
     text_height = text_bbox[3] - text_bbox[1]
-    bubble_height = max(34 * render_scale, math.ceil(text_height + padding_y * 2))
-    text_y = bubble_top + round((bubble_height - text_height) / 2) - text_bbox[1]
+    line_height = max(text_height, emoji_size)
+    line_spacing = 3 * render_scale
+    content_height = line_height * len(lines) + line_spacing * max(0, len(lines) - 1)
+    bubble_height = max(34 * render_scale, math.ceil(content_height + padding_y * 2))
     # Keep every bubble attachment the same width. Discord may expand narrow
     # images to the available chat width on mobile, so transparent space on
     # the right keeps the visible bubble compact and left-aligned.
@@ -2677,14 +2866,66 @@ def render_messenger_message_png(character_value: str, message: str) -> bytes | 
     draw = ImageDraw.Draw(image)
 
     bubble_color = messenger_bubble_color(character_value)
-    draw.rounded_rectangle((bubble_left, bubble_top, bubble_right, bubble_top + bubble_height),
-                           radius=16 * render_scale, fill=bubble_color)
-    tail_center = bubble_top + min(17 * render_scale, bubble_height // 2)
-    draw.polygon(((bubble_left + render_scale, tail_center - 4 * render_scale),
-                  (bubble_left - 5 * render_scale, tail_center),
-                  (bubble_left + render_scale, tail_center + 4 * render_scale)), fill=bubble_color)
-    draw.multiline_text((bubble_left + padding_x, text_y), message_text,
-                        font=text_font, fill=text_color, spacing=3 * render_scale)
+    bubble_bottom = bubble_top + bubble_height
+    if thought_bubble:
+        # Draw the detached thought dots first so the nearest dot can tuck
+        # underneath the cloud edge like a conventional thought balloon.
+        draw.ellipse((bubble_left - 22 * render_scale, bubble_bottom - 13 * render_scale,
+                      bubble_left - 14 * render_scale, bubble_bottom - 5 * render_scale), fill=bubble_color)
+        draw.ellipse((bubble_left - 13 * render_scale, bubble_bottom - 10 * render_scale,
+                      bubble_left - 3 * render_scale, bubble_bottom), fill=bubble_color)
+
+        puff_radius = 13 * render_scale
+        core = (bubble_left + puff_radius, bubble_top + 9 * render_scale,
+                bubble_right - puff_radius, bubble_bottom - 9 * render_scale)
+        draw.rounded_rectangle(core, radius=16 * render_scale, fill=bubble_color)
+        top_y = bubble_top + 14 * render_scale
+        bottom_y = bubble_bottom - 14 * render_scale
+        horizontal_step = 22 * render_scale
+        for center_x in range(bubble_left + 14 * render_scale, bubble_right - 13 * render_scale, horizontal_step):
+            draw.ellipse((center_x - puff_radius, top_y - puff_radius,
+                          center_x + puff_radius, top_y + puff_radius), fill=bubble_color)
+            draw.ellipse((center_x - puff_radius, bottom_y - puff_radius,
+                          center_x + puff_radius, bottom_y + puff_radius), fill=bubble_color)
+        vertical_step = 22 * render_scale
+        for center_y in range(bubble_top + 25 * render_scale, bubble_bottom - 24 * render_scale, vertical_step):
+            draw.ellipse((bubble_left + render_scale, center_y - puff_radius,
+                          bubble_left + 27 * render_scale, center_y + puff_radius), fill=bubble_color)
+            draw.ellipse((bubble_right - 27 * render_scale, center_y - puff_radius,
+                          bubble_right - render_scale, center_y + puff_radius), fill=bubble_color)
+    else:
+        draw.rounded_rectangle((bubble_left, bubble_top, bubble_right, bubble_bottom),
+                               radius=16 * render_scale, fill=bubble_color)
+        tail_center = bubble_top + min(17 * render_scale, bubble_height // 2)
+        draw.polygon(((bubble_left + render_scale, tail_center - 4 * render_scale),
+                      (bubble_left - 5 * render_scale, tail_center),
+                      (bubble_left + render_scale, tail_center + 4 * render_scale)), fill=bubble_color)
+    line_y = bubble_top + max(0, (bubble_height - content_height) // 2)
+    for current_line in lines:
+        x = bubble_left + padding_x
+        text_run: list[str] = []
+
+        def draw_text_run() -> None:
+            nonlocal x
+            if not text_run:
+                return
+            value = "".join(text_run)
+            bounds = measure.textbbox((0, 0), value, font=text_font)
+            run_height = bounds[3] - bounds[1]
+            y = line_y + (line_height - run_height) // 2 - bounds[1]
+            draw.text((x, y), value, font=text_font, fill=text_color)
+            x += measure.textlength(value, font=text_font)
+            text_run.clear()
+
+        for kind, value in current_line:
+            if kind == "emoji":
+                draw_text_run()
+                image.alpha_composite(emoji_bitmaps[value], (x, line_y + (line_height - emoji_size) // 2))
+                x += emoji_size
+            else:
+                text_run.append(value)
+        draw_text_run()
+        line_y += line_height + line_spacing
     image = image.resize((math.ceil(width / render_scale), math.ceil(height / render_scale)),
                          resample=Image.Resampling.LANCZOS)
 
@@ -7229,13 +7470,14 @@ async def send_observation_rest(interaction: discord.Interaction, sheet_id: str,
 @app_commands.guild_only()
 @app_commands.rename(character="캐릭터", text="대사")
 @app_commands.autocomplete(character=character_autocomplete)
-@app_commands.describe(character="등록한 캐릭터를 고르거나 NPC 이름을 직접 입력해 주세요", text="말풍선에 넣을 대사")
+@app_commands.describe(character="등록한 캐릭터를 고르거나 NPC 이름을 직접 입력해 주세요", text="생각말풍선은 oO(대사) 형식으로 입력해 주세요")
 async def messenger_message(
     interaction: discord.Interaction,
     character: str,
     text: str,
 ) -> None:
     message = text.strip()
+    message, thought_bubble = parse_messenger_message_style(message)
     if not message:
         await send_response(interaction, "말풍선에 넣을 대사를 입력해 주세요!", ephemeral=True)
         return
@@ -7276,9 +7518,12 @@ async def messenger_message(
             if avatar_png is not None
             else asyncio.to_thread(render_messenger_avatar_png, character_value, character_name)
         )
-        avatar_png, bubble_png = await asyncio.gather(
+        avatar_png, emoji_images = await asyncio.gather(
             avatar_task,
-            asyncio.to_thread(render_messenger_message_png, character_value, message),
+            load_messenger_emoji_images(message),
+        )
+        bubble_png = await asyncio.to_thread(
+            render_messenger_message_png, character_value, message, emoji_images, thought_bubble
         )
         if avatar_png is None or bubble_png is None:
             font_path = resolve_combat_font_path()

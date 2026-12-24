@@ -3154,7 +3154,27 @@ def render_combat_status_png(session: CombatSession) -> bytes | None:
         else:
             player_order = sum(not previous.enemy_id for _, previous in members[:participant_index])
             fill = palette[player_order % len(palette)]
-        draw.ellipse(box, fill=fill, outline="#79d6a1" if member is current else "#a8b9b0",
+        avatar_bytes = registry.get_character_avatar(member.character_value) if not member.enemy_id else None
+        avatar_drawn = False
+        if avatar_bytes:
+            try:
+                with Image.open(io.BytesIO(avatar_bytes)) as source:
+                    avatar = source.convert("RGBA")
+                crop_side = min(avatar.size)
+                crop_left = (avatar.width - crop_side) // 2
+                crop_top = (avatar.height - crop_side) // 2
+                avatar = avatar.crop((crop_left, crop_top, crop_left + crop_side, crop_top + crop_side))
+                avatar = avatar.resize((marker_diameter, marker_diameter), Image.Resampling.LANCZOS)
+                marker_image = Image.new("RGBA", (marker_diameter, marker_diameter), fill)
+                marker_image.alpha_composite(avatar)
+                mask = Image.new("L", (marker_diameter, marker_diameter), 0)
+                ImageDraw.Draw(mask).ellipse((0, 0, marker_diameter - 1, marker_diameter - 1), fill=255)
+                image.paste(marker_image, (box[0], box[1]), mask)
+                avatar_drawn = True
+            except (OSError, ValueError):
+                avatar_drawn = False
+        draw.ellipse(box, fill=None if avatar_drawn else fill,
+                     outline="#79d6a1" if member is current else "#a8b9b0",
                      width=3 if member is current else 1)
         label_words = member.character_name.split() or [member.character_name]
         base_size = 17 if marker_diameter >= 34 else 12

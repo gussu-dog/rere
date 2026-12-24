@@ -73,6 +73,12 @@ PRECONFIGURED_SPREADSHEETS = [
     (TRACKING_SPREADSHEET_ID, "추적! 오후3시!"),
     ("1M1mnu9C4Yb7HH5VSBwJjvuxP2v_87_89TNcbqQgnHvQ", "엠피리언 동창회 ~빛나던 청춘의 조각을 모아~"),
 ]
+COMBAT_SHEET_NAME_LABELS = {
+    PRECONFIGURED_SPREADSHEETS[0][0]: "위초",
+    SORTED_TABLE_SPREADSHEET_ID: "펄프",
+    TRACKING_SPREADSHEET_ID: "추적",
+    PRECONFIGURED_SPREADSHEETS[3][0]: "위초",
+}
 EXCLUDED_TABS = {"가나다순 정렬 백지시트", "공지"}
 CHARACTERISTIC_NAMES = {"근력", "민첩", "정신", "건강", "외모", "교육", "크기", "지능", "행운", "이성"}
 XLSX_RELATIONSHIP_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -1832,6 +1838,29 @@ class CombatParticipant:
     @property
     def paralyzed(self) -> bool:
         return self.paralysis_stacks > 0
+
+
+def disambiguate_combat_character_names(participants: list[CombatParticipant]) -> None:
+    for member in participants:
+        if member.enemy_id:
+            continue
+        _source, separator, character_name = member.character_value.partition("|")
+        if separator and character_name.strip():
+            member.character_name = character_name.strip()
+
+    name_counts: dict[str, int] = {}
+    for member in participants:
+        key = member.character_name.casefold()
+        name_counts[key] = name_counts.get(key, 0) + 1
+
+    for member in participants:
+        if name_counts.get(member.character_name.casefold(), 0) < 2 or member.enemy_id:
+            continue
+        spreadsheet_id = member.avatar_reference.partition("|")[0].strip()
+        source_label = COMBAT_SHEET_NAME_LABELS.get(spreadsheet_id)
+        if source_label is None:
+            source_label = member.character_value.partition("|")[0].strip() or "시트"
+        member.character_name = f"({source_label}){member.character_name}"
 
 
 @dataclass
@@ -4952,6 +4981,7 @@ class CombatLobbyView(discord.ui.View):
                     [member.avatar_reference or member.character_value
                      for member in session.participants if not member.enemy_id]
                 )
+                disambiguate_combat_character_names(session.participants)
                 difficulty_count = sum(2 if member.is_pulp else 1 for member in session.participants if not member.enemy_id)
                 for member in session.participants:
                     randomize_raid_enemy(member, difficulty_count)

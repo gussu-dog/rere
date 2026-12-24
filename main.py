@@ -7921,7 +7921,7 @@ def parse_chat_choice_request(request_text: str) -> list[str] | None:
         ).strip()
         return [
             item.strip().strip("\"'“”‘’「」『』")
-            for item in re.split(r"[,，、]|(?<![A-Za-z])vs\.?(?![A-Za-z])", choice_text, flags=re.IGNORECASE)
+            for item in re.split(r"[,，、/]|(?<![A-Za-z])vs\.?(?![A-Za-z])", choice_text, flags=re.IGNORECASE)
             if item.strip().strip("\"'“”‘’「」『』")
         ]
 

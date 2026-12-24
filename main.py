@@ -7947,6 +7947,19 @@ async def on_chat_rere_request(message: discord.Message) -> None:
     if prefix is None:
         return
     request_text = content[prefix.end():]
+    if not request_text.strip(" \t\r\n,，.!?！？~…"):
+        await message.channel.send(
+            random.choice(
+                (
+                    "네! 레레 대기하고 있어요!",
+                    "네! 무슨 일 있으세요?",
+                    "네~! 레레를 부르셨나요?",
+                    "네, 말씀해 주세요! 레레가 도와드릴게요!",
+                    "네! 무엇을 도와드릴까요?",
+                )
+            )
+        )
+        return
     request = request_text.casefold()
     wants_fortune = "운세" in request
     wants_cheer = "응원" in request

@@ -7911,21 +7911,26 @@ def parse_chat_choice_request(request_text: str) -> list[str] | None:
     if marker is None:
         return None
 
-    # The choice list is the comma-separated text immediately before the request.
-    # Ignore a trailing phrase such as "중에 하나" and any sentence before the list.
-    choice_text = request_text[:marker.start()]
-    choice_text = re.split(r"[\n.!?！？;；:：]", choice_text)[-1].strip()
-    choice_text = re.sub(
-        r"\s*중(?:에서|에)?\s*(?:(?:하나|한\s*개)(?:를|만)?\s*)?$",
-        "",
-        choice_text,
-    ).strip()
-    choices = [
-        item.strip().strip("\"'“”‘’「」『』")
-        for item in re.split(r"[,，、]", choice_text)
-        if item.strip().strip("\"'“”‘’「」『』")
-    ]
-    return choices if len(choices) >= 2 else None
+    def split_choices(choice_text: str) -> list[str]:
+        # Keep the last sentence so unrelated text before the list is ignored.
+        choice_text = re.split(r"[\n.!?！？;；:：]", choice_text)[-1].strip()
+        choice_text = re.sub(
+            r"\s*중(?:에서|에)?\s*(?:(?:하나|한\s*개)(?:를|만)?\s*)?$",
+            "",
+            choice_text,
+        ).strip()
+        return [
+            item.strip().strip("\"'“”‘’「」『』")
+            for item in re.split(r"[,，、]", choice_text)
+            if item.strip().strip("\"'“”‘’「」『』")
+        ]
+
+    # Accept both "A, B 중에 하나 골라줘" and "골라줘 A, B".
+    for choice_text in (request_text[:marker.start()], request_text[marker.end():]):
+        choices = split_choices(choice_text)
+        if len(choices) >= 2:
+            return choices
+    return None
 
 
 async def on_chat_rere_request(message: discord.Message) -> None:

@@ -1741,6 +1741,7 @@ class CombatParticipant:
     player_name: str
     character_value: str
     character_name: str
+    avatar_reference: str = ""
     dexterity: int = 0
     strength: int = 0
     constitution: int = 0
@@ -3170,7 +3171,8 @@ def render_combat_status_png(session: CombatSession) -> bytes | None:
         else:
             player_order = sum(not previous.enemy_id for _, previous in members[:participant_index])
             fill = palette[player_order % len(palette)]
-        avatar_bytes = registry.get_character_avatar(member.character_value) if not member.enemy_id else None
+        avatar_reference = member.avatar_reference or member.character_value
+        avatar_bytes = registry.get_character_avatar(avatar_reference) if not member.enemy_id else None
         avatar_drawn = False
         if avatar_bytes:
             try:
@@ -4894,7 +4896,8 @@ class CombatLobbyView(discord.ui.View):
                     await interaction.followup.send(f"전투를 시작하려면 캐릭터가 {minimum}명 이상 참가해야 해요.", ephemeral=True)
                     return
                 await registry.refresh_character_avatars(
-                    [member.character_value for member in session.participants if not member.enemy_id]
+                    [member.avatar_reference or member.character_value
+                     for member in session.participants if not member.enemy_id]
                 )
                 difficulty_count = sum(2 if member.is_pulp else 1 for member in session.participants if not member.enemy_id)
                 for member in session.participants:
@@ -7439,6 +7442,7 @@ async def join_combat(interaction: discord.Interaction, character: str, *, expec
             interaction.user.display_name,
             selected,
             display_name,
+            avatar_reference=f"{resolved[0]}|{resolved[1]}",
             is_pulp=resolved[0] == SORTED_TABLE_SPREADSHEET_ID,
             team=team if session.mode == "팀전" else "",
         ))

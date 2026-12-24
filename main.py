@@ -95,7 +95,7 @@ SKILL_BASE_VALUES = {
     "근접전": 25, "고고학": 1, "인류학": 1, "변장": 5,
     "자물쇠따기": 1, "조종": 1, "손재주": 10, "항법": 10,
     "도약": 20, "승마": 5, "투척": 20, "신용": 0,
-    "크툴루신화": 0, "폭파": 1,
+    "폭파": 1,
 }
 # Used only for /기능판정's autocomplete and default-value fallback.
 # Observation keeps using the sheet values and its separate selection logic.
@@ -707,20 +707,21 @@ class SheetRegistry:
             return []
         # Autocomplete must reflect this character sheet only. Adding every
         # standard skill here exposed skills the sheet does not actually use.
-        return sorted(data.values, key=str.casefold)
+        return sorted((skill for skill, value in data.values.items() if value > 0), key=str.casefold)
 
     async def get_skill_value(self, character_value: str, skill_name: str) -> int | None:
         data = await self._get_skill_data(character_value)
         if not data:
             return None
-        sheet_value = next((value for key, value in data.values.items() if key.casefold() == skill_name.casefold()), None)
+        skill_key = normalize_skill_lookup_key(skill_name)
+        sheet_value = next((value for key, value in data.values.items() if normalize_skill_lookup_key(key) == skill_key), None)
         if sheet_value is not None:
             return sheet_value
-        if skill_name.casefold() == "회피":
+        if skill_key == normalize_skill_lookup_key("회피"):
             dexterity = next((value for key, value in data.values.items() if key.casefold() == "민첩"), None)
             if dexterity is not None:
                 return dexterity // 2
-        return next((value for key, value in CHECK_DEFAULT_SKILL_VALUES.items() if key.casefold() == skill_name.casefold()), None)
+        return next((value for key, value in CHECK_DEFAULT_SKILL_VALUES.items() if normalize_skill_lookup_key(key) == skill_key), None)
 
     async def get_combat_weapons(self, character_value: str, *, refresh: bool = False) -> list[CombatWeapon]:
         data = await self._get_skill_data(character_value, force_refresh=refresh)
@@ -762,7 +763,7 @@ class SheetRegistry:
             escaped_tab = tab.replace("'", "''")
             use_sorted_table = spreadsheet_id == SORTED_TABLE_SPREADSHEET_ID
             ranges = (
-                [f"'{escaped_tab}'!A1:AN18", f"'{escaped_tab}'!B129:M200", f"'{escaped_tab}'!O21:AL27", f"'{escaped_tab}'!A83:AN115", f"'{escaped_tab}'!AE12"]
+                [f"'{escaped_tab}'!A1:AN18", f"'{escaped_tab}'!O21:AL27", f"'{escaped_tab}'!A83:AN115", f"'{escaped_tab}'!B30:AA75", f"'{escaped_tab}'!B77:AA81", f"'{escaped_tab}'!AE12"]
                 if use_sorted_table else
                 [f"'{escaped_tab}'!A1:AN18", f"'{escaped_tab}'!S3:AH7", f"'{escaped_tab}'!C19:N80", f"'{escaped_tab}'!P19:AA80", f"'{escaped_tab}'!AC19:AN80", f"'{escaped_tab}'!A41:AN70", f"'{escaped_tab}'!AE9"]
             )
@@ -853,12 +854,17 @@ class SheetRegistry:
         result: dict[str, int] = {}
         for range_index in (2, 3, 4):
             for cells in cls._range_rows(value_ranges, range_index):
-                if len(cells) < 10:
+                if not cells:
                     continue
-                total = parse_int(cells[9])
+                main_skill = cells[0]
+                # "크툴루 신화" is laid out differently in standard sheets:
+                # its displayed value is in AI (offset 6 from AC), not AL (offset 9).
+                value_index = 6 if normalize_skill_lookup_key(main_skill) == normalize_skill_lookup_key("크툴루 신화") else 9
+                if len(cells) <= value_index:
+                    continue
+                total = parse_int(cells[value_index])
                 if total is None:
                     continue
-                main_skill = cells[0] if cells else ""
                 specialization = cells[3] if len(cells) > 3 else ""
                 if is_potential_skill_name(main_skill) and is_potential_skill_name(specialization):
                     add_skill(result, f"{main_skill} | {specialization}", total)
@@ -889,7 +895,7 @@ class SheetRegistry:
     @classmethod
     def _parse_characteristics(cls, value_ranges: list[dict[str, Any]], use_sorted_table: bool) -> dict[str, int]:
         result: dict[str, int] = {}
-        rows = cls._range_rows(value_ranges, 2 if use_sorted_table else 1)
+        rows = cls._range_rows(value_ranges, 1)
         for row_index, cells in enumerate(rows):
             for column_index, label in enumerate(cells):
                 name = next((item for item in CHARACTERISTIC_NAMES - {"이성"} if label.casefold().startswith(item.casefold())), None)
@@ -905,19 +911,50 @@ class SheetRegistry:
     @classmethod
     def _parse_sorted_table_skill_values(cls, value_ranges: list[dict[str, Any]]) -> dict[str, int]:
         result: dict[str, int] = {}
-        for cells in cls._range_rows(value_ranges, 1):
-            for label_index in (0, 4, 8):
-                value_index = label_index + 3
-                if len(cells) <= value_index:
-                    continue
-                value = parse_int(cells[value_index])
-                if value is None:
-                    continue
-                name = cells[label_index]
-                separator = name.find(":")
-                if 0 < separator < len(name) - 1:
-                    name = f"{name[:separator]} | {name[separator + 1:]}"
-                add_skill(result, name, value)
+        def find_skill_columns(rows: list[list[str]]) -> tuple[int | None, list[tuple[int, int]]]:
+            for index, row in enumerate(rows):
+                name_indices = [column for column, cell in enumerate(row) if cell.strip().startswith("기능 이름")]
+                final_indices = [column for column, cell in enumerate(row) if cell.strip() == "최종"]
+                pairs = []
+                for name_index in name_indices:
+                    next_name_index = min((other for other in name_indices if other > name_index), default=len(row))
+                    value_index = next((value for value in final_indices if name_index < value < next_name_index), None)
+                    if value_index is not None:
+                        pairs.append((name_index, value_index))
+                if pairs:
+                    return index, pairs
+            return None, []
+
+        main_rows = cls._range_rows(value_ranges, 3)
+        header_index, column_pairs = find_skill_columns(main_rows)
+        if header_index is None or not column_pairs:
+            return result
+
+        def add_rows(rows: list[list[str]], start_index: int, pairs: list[tuple[int, int]], *, skip_zero: bool = False) -> None:
+            for cells in rows[start_index:]:
+                for name_index, value_index in pairs:
+                    if max(name_index, value_index) >= len(cells):
+                        continue
+                    name = cells[name_index].strip()
+                    if not name or "선택" in name:
+                        continue
+                    value = parse_int(cells[value_index])
+                    if value is None or (skip_zero and value <= 0):
+                        continue
+                    separator = name.find(":")
+                    if 0 < separator < len(name) - 1:
+                        name = f"{name[:separator]} | {name[separator + 1:]}"
+                    add_skill(result, name, value)
+
+        add_rows(main_rows, header_index + 1, column_pairs)
+
+        additional_rows = cls._range_rows(value_ranges, 4)
+        additional_header, additional_pairs = find_skill_columns(additional_rows)
+        if additional_pairs:
+            add_rows(additional_rows, (additional_header or 0) + 1, additional_pairs, skip_zero=True)
+        else:
+            # The lower custom-skill area reuses the main table's columns but may omit its header.
+            add_rows(additional_rows, 0, column_pairs, skip_zero=True)
         return result
 
     @classmethod
@@ -943,7 +980,7 @@ class SheetRegistry:
 
     @classmethod
     def _parse_combat_weapons(cls, value_ranges: list[dict[str, Any]], use_sorted_table: bool) -> list[CombatWeapon]:
-        range_index = 3 if use_sorted_table else 5
+        range_index = 2 if use_sorted_table else 5
         rows = cls._range_rows(value_ranges, range_index)
         header_index = next((
             index for index, row in enumerate(rows)
@@ -1052,6 +1089,10 @@ def normalize_weapon_skill_reference(reference: str) -> str:
 
 def has_casefold_key(values: dict[str, Any], wanted: str) -> bool:
     return any(key.casefold() == wanted.casefold() for key in values)
+
+
+def normalize_skill_lookup_key(text: str) -> str:
+    return "".join(text.split()).casefold()
 
 
 def is_potential_skill_name(text: str) -> bool:
@@ -7793,6 +7834,8 @@ async def observe(interaction: discord.Interaction, character: str) -> None:
         investment_by_skill = {name.casefold(): points for name, points in (data.invested_points or {}).items()}
         dexterity = next((v for k, v in data.values.items() if k.casefold() == "민첩"), None)
         for skill, value in data.values.items():
+            if value <= 0:
+                continue
             base_name = skill.split("|", 1)[0].strip()
             if base_name.casefold() in CHARACTERISTIC_NAMES:
                 continue

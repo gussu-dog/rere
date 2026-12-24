@@ -2639,9 +2639,19 @@ def _is_messenger_emoji_base(char: str) -> bool:
         0x1F000 <= codepoint <= 0x1FAFF
         or 0x2600 <= codepoint <= 0x27BF
         or 0x1F1E6 <= codepoint <= 0x1F1FF
+        or 0x2194 <= codepoint <= 0x2199
+        or 0x21A9 <= codepoint <= 0x21AA
+        or 0x231A <= codepoint <= 0x231B
+        or 0x23E9 <= codepoint <= 0x23F3
+        or 0x23F8 <= codepoint <= 0x23FA
+        or 0x25AA <= codepoint <= 0x25AB
+        or 0x25FB <= codepoint <= 0x25FE
+        or 0x2934 <= codepoint <= 0x2935
+        or 0x2B05 <= codepoint <= 0x2B07
+        or 0x2B1B <= codepoint <= 0x2B1C
         or codepoint in {
-            0x00A9, 0x00AE, 0x203C, 0x2049, 0x2122, 0x2139, 0x24C2,
-            0x3030, 0x303D, 0x3297, 0x3299,
+            0x00A9, 0x00AE, 0x203C, 0x2049, 0x2122, 0x2139, 0x2328, 0x23CF,
+            0x24C2, 0x25B6, 0x25C0, 0x2B50, 0x2B55, 0x3030, 0x303D, 0x3297, 0x3299,
         }
     )
 
@@ -2704,6 +2714,23 @@ def messenger_emoji_asset_urls(message: str) -> dict[str, str]:
     return urls
 
 
+def strip_messenger_emoji_tokens(message: str) -> str:
+    text: list[str] = []
+    position = 0
+    while position < len(message):
+        custom = _MESSENGER_CUSTOM_EMOJI_PATTERN.match(message, position)
+        if custom:
+            position = custom.end()
+            continue
+        emoji = _messenger_emoji_cluster_at(message, position)
+        if emoji:
+            position += len(emoji)
+            continue
+        text.append(message[position])
+        position += 1
+    return "".join(text).strip()
+
+
 def _normalize_messenger_emoji(data: bytes) -> bytes | None:
     if Image is None:
         return None
@@ -2734,13 +2761,17 @@ async def load_messenger_emoji_images(message: str) -> dict[str, bytes]:
         async with semaphore:
             try:
                 async with session.get(url, timeout=aiohttp.ClientTimeout(total=4)) as response:
-                    if response.status != 200 or (response.content_length and response.content_length > 1_000_000):
+                    if response.status != 200:
+                        print(f"Messenger emoji asset unavailable (HTTP {response.status}).")
+                        return None
+                    if response.content_length and response.content_length > 1_000_000:
                         return None
                     raw = await response.read()
                 if len(raw) > 1_000_000:
                     return None
                 normalized = await asyncio.to_thread(_normalize_messenger_emoji, raw)
-            except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+                print(f"Messenger emoji asset fetch failed ({type(exc).__name__}).")
                 return None
         if normalized is not None:
             _MESSENGER_EMOJI_CACHE[url] = normalized
@@ -2776,13 +2807,11 @@ def render_messenger_message_png(
         return None
 
     render_scale = 2
-    bubble_left = (24 if thought_bubble else 6) * render_scale
-    max_text_width = (330 if thought_bubble else 360) * render_scale
+    bubble_left = (12 if thought_bubble else 6) * render_scale
+    max_text_width = 360 * render_scale
     text_font = combat_image_font(16 * render_scale)
     measure = ImageDraw.Draw(Image.new("RGB", (1, 1)))
-    padding_x, padding_y = ((16, 12) if thought_bubble else (12, 8))
-    padding_x *= render_scale
-    padding_y *= render_scale
+    padding_x, padding_y = 12 * render_scale, 8 * render_scale
     emoji_size = 18 * render_scale
     emoji_images = emoji_images or {}
     emoji_bitmaps: dict[str, Any] = {}
@@ -2868,31 +2897,14 @@ def render_messenger_message_png(
     bubble_color = messenger_bubble_color(character_value)
     bubble_bottom = bubble_top + bubble_height
     if thought_bubble:
-        # Draw the detached thought dots first so the nearest dot can tuck
-        # underneath the cloud edge like a conventional thought balloon.
-        draw.ellipse((bubble_left - 22 * render_scale, bubble_bottom - 13 * render_scale,
-                      bubble_left - 14 * render_scale, bubble_bottom - 5 * render_scale), fill=bubble_color)
-        draw.ellipse((bubble_left - 13 * render_scale, bubble_bottom - 10 * render_scale,
-                      bubble_left - 3 * render_scale, bubble_bottom), fill=bubble_color)
-
-        puff_radius = 13 * render_scale
-        core = (bubble_left + puff_radius, bubble_top + 9 * render_scale,
-                bubble_right - puff_radius, bubble_bottom - 9 * render_scale)
-        draw.rounded_rectangle(core, radius=16 * render_scale, fill=bubble_color)
-        top_y = bubble_top + 14 * render_scale
-        bottom_y = bubble_bottom - 14 * render_scale
-        horizontal_step = 22 * render_scale
-        for center_x in range(bubble_left + 14 * render_scale, bubble_right - 13 * render_scale, horizontal_step):
-            draw.ellipse((center_x - puff_radius, top_y - puff_radius,
-                          center_x + puff_radius, top_y + puff_radius), fill=bubble_color)
-            draw.ellipse((center_x - puff_radius, bottom_y - puff_radius,
-                          center_x + puff_radius, bottom_y + puff_radius), fill=bubble_color)
-        vertical_step = 22 * render_scale
-        for center_y in range(bubble_top + 25 * render_scale, bubble_bottom - 24 * render_scale, vertical_step):
-            draw.ellipse((bubble_left + render_scale, center_y - puff_radius,
-                          bubble_left + 27 * render_scale, center_y + puff_radius), fill=bubble_color)
-            draw.ellipse((bubble_right - 27 * render_scale, center_y - puff_radius,
-                          bubble_right - render_scale, center_y + puff_radius), fill=bubble_color)
+        # Keep the regular rounded rectangle; only replace its triangular tail
+        # with two small circles that trail down and left.
+        draw.ellipse((bubble_left - 5 * render_scale, bubble_bottom - 18 * render_scale,
+                      bubble_left + render_scale, bubble_bottom - 12 * render_scale), fill=bubble_color)
+        draw.ellipse((bubble_left - 11 * render_scale, bubble_bottom - 7 * render_scale,
+                      bubble_left - 7 * render_scale, bubble_bottom - 3 * render_scale), fill=bubble_color)
+        draw.rounded_rectangle((bubble_left, bubble_top, bubble_right, bubble_bottom),
+                               radius=16 * render_scale, fill=bubble_color)
     else:
         draw.rounded_rectangle((bubble_left, bubble_top, bubble_right, bubble_bottom),
                                radius=16 * render_scale, fill=bubble_color)
@@ -2914,7 +2926,7 @@ def render_messenger_message_png(
             run_height = bounds[3] - bounds[1]
             y = line_y + (line_height - run_height) // 2 - bounds[1]
             draw.text((x, y), value, font=text_font, fill=text_color)
-            x += measure.textlength(value, font=text_font)
+            x += round(measure.textlength(value, font=text_font))
             text_run.clear()
 
         for kind, value in current_line:
@@ -7493,6 +7505,7 @@ async def messenger_message(
         return
 
     await interaction.response.defer(thinking=True, ephemeral=True)
+    stage = "캐릭터 확인"
     try:
         selected = None
         registered_reference = None
@@ -7513,18 +7526,37 @@ async def messenger_message(
                 registered_reference = f"{_sheet_id}|{character_name}"
         character_value = selected or entered_character
         avatar_png = registry.get_character_avatar(registered_reference)
-        avatar_task = (
+        avatar_task = asyncio.create_task(
             asyncio.sleep(0, result=avatar_png)
             if avatar_png is not None
             else asyncio.to_thread(render_messenger_avatar_png, character_value, character_name)
         )
-        avatar_png, emoji_images = await asyncio.gather(
-            avatar_task,
-            load_messenger_emoji_images(message),
-        )
-        bubble_png = await asyncio.to_thread(
-            render_messenger_message_png, character_value, message, emoji_images, thought_bubble
-        )
+        render_message = message
+        stage = "이모지 준비"
+        try:
+            avatar_png, emoji_images = await asyncio.gather(
+                avatar_task,
+                load_messenger_emoji_images(message),
+            )
+        except Exception as exc:
+            print(f"Messenger emoji preparation failed ({type(exc).__name__}): {exc}")
+            avatar_png = await avatar_task
+            emoji_images = {}
+            render_message = strip_messenger_emoji_tokens(message) or "?"
+
+        stage = "말풍선 렌더링"
+        try:
+            bubble_png = await asyncio.to_thread(
+                render_messenger_message_png, character_value, render_message, emoji_images, thought_bubble
+            )
+        except Exception as exc:
+            if not emoji_images:
+                raise
+            print(f"Messenger emoji render fallback ({type(exc).__name__}): {exc}")
+            fallback_message = strip_messenger_emoji_tokens(message) or "?"
+            bubble_png = await asyncio.to_thread(
+                render_messenger_message_png, character_value, fallback_message, {}, thought_bubble
+            )
         if avatar_png is None or bubble_png is None:
             font_path = resolve_combat_font_path()
             print(
@@ -7544,6 +7576,7 @@ async def messenger_message(
         if not isinstance(channel, (discord.TextChannel, discord.ForumChannel, discord.VoiceChannel, discord.StageChannel)):
             await interaction.edit_original_response(content="이 채널에서는 캐릭터 웹훅 메시지를 보낼 수 없어요.")
             return
+        stage = "웹훅 전송"
         await send_character_message_webhook(
             channel,
             thread=thread,
@@ -7569,8 +7602,12 @@ async def messenger_message(
     except SheetError as exc:
         await interaction.edit_original_response(content=str(exc))
     except Exception as exc:
-        print(f"Messenger message render failed ({type(exc).__name__}).")
-        await interaction.edit_original_response(content="메시지를 보내지 못했어요. 이 채널의 웹훅 권한을 확인해 주세요!")
+        print(f"Messenger {stage} failed ({type(exc).__name__}): {exc}")
+        if stage == "웹훅 전송":
+            detail = "메시지를 보내지 못했어요. 이 채널의 웹훅 권한을 확인해 주세요!"
+        else:
+            detail = "말풍선 이미지를 처리하지 못했어요. 서버 콘솔에 원인이 기록됐어요."
+        await interaction.edit_original_response(content=detail)
 
 
 @bot.tree.command(name="관찰", description="캐릭터들이 무엇을 하고 있는지 살펴보고 올게요!")

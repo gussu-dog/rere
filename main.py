@@ -2812,18 +2812,24 @@ def render_messenger_message_png(
     text_font = combat_image_font(16 * render_scale)
     measure = ImageDraw.Draw(Image.new("RGB", (1, 1)))
     padding_x, padding_y = 12 * render_scale, 8 * render_scale
-    emoji_size = 18 * render_scale
     emoji_images = emoji_images or {}
     emoji_bitmaps: dict[str, Any] = {}
+    emoji_sizes: dict[str, int] = {}
     for token, data in emoji_images.items():
         try:
             with Image.open(io.BytesIO(data)) as source:
                 source.seek(0)
                 emoji = source.convert("RGBA")
+                alpha_bounds = emoji.getchannel("A").getbbox()
+                if alpha_bounds is None:
+                    continue
+                emoji = emoji.crop(alpha_bounds)
+                emoji_size = (24 if _MESSENGER_CUSTOM_EMOJI_PATTERN.fullmatch(token) else 20) * render_scale
                 emoji.thumbnail((emoji_size, emoji_size), Image.Resampling.LANCZOS)
                 canvas = Image.new("RGBA", (emoji_size, emoji_size), (0, 0, 0, 0))
                 canvas.alpha_composite(emoji, ((emoji_size - emoji.width) // 2, (emoji_size - emoji.height) // 2))
                 emoji_bitmaps[token] = canvas
+                emoji_sizes[token] = emoji_size
         except (OSError, ValueError):
             continue
 
@@ -2863,7 +2869,7 @@ def render_messenger_message_png(
             line = []
             line_width = 0.0
             continue
-        unit_width = emoji_size if kind == "emoji" else measure.textlength(value, font=text_font)
+        unit_width = emoji_sizes[value] if kind == "emoji" else measure.textlength(value, font=text_font)
         if line and line_width + unit_width > max_text_width:
             lines.append(line)
             line = []
@@ -2872,7 +2878,7 @@ def render_messenger_message_png(
         line_width += unit_width
     lines.append(line)
 
-    line_widths = [sum(emoji_size if kind == "emoji" else measure.textlength(value, font=text_font)
+    line_widths = [sum(emoji_sizes[value] if kind == "emoji" else measure.textlength(value, font=text_font)
                        for kind, value in line) for line in lines]
     longest_line = max(line_widths, default=0)
     bubble_width = max(70 * render_scale, min(max_text_width + padding_x * 2,
@@ -2881,7 +2887,7 @@ def render_messenger_message_png(
     bubble_top = 2 * render_scale
     text_bbox = measure.textbbox((0, 0), "한Ag", font=text_font)
     text_height = text_bbox[3] - text_bbox[1]
-    line_height = max(text_height, emoji_size)
+    line_height = max(text_height, max(emoji_sizes.values(), default=0))
     line_spacing = 3 * render_scale
     content_height = line_height * len(lines) + line_spacing * max(0, len(lines) - 1)
     bubble_height = max(34 * render_scale, math.ceil(content_height + padding_y * 2))
@@ -2932,6 +2938,7 @@ def render_messenger_message_png(
         for kind, value in current_line:
             if kind == "emoji":
                 draw_text_run()
+                emoji_size = emoji_sizes[value]
                 image.alpha_composite(emoji_bitmaps[value], (x, line_y + (line_height - emoji_size) // 2))
                 x += emoji_size
             else:

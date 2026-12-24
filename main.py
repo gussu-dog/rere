@@ -629,6 +629,22 @@ class SheetRegistry:
             await task
         return self.get_character_avatar(character_reference)
 
+    async def refresh_character_avatars(self, character_references: list[str]) -> None:
+        spreadsheet_ids: list[str] = []
+        for character_reference in dict.fromkeys(character_references):
+            spreadsheet_id, separator, _tab = character_reference.partition("|")
+            if not separator or not spreadsheet_id:
+                continue
+            self.schedule_character_avatar_refresh(character_reference)
+            if spreadsheet_id not in spreadsheet_ids:
+                spreadsheet_ids.append(spreadsheet_id)
+        tasks = [
+            task for spreadsheet_id in spreadsheet_ids
+            if (task := self._avatar_refresh_tasks.get(spreadsheet_id)) is not None
+        ]
+        if tasks:
+            await asyncio.gather(*tasks)
+
     async def _refresh_queued_character_avatars(self, spreadsheet_id: str) -> None:
         try:
             while self._avatar_refresh_pending.get(spreadsheet_id):
@@ -4877,6 +4893,9 @@ class CombatLobbyView(discord.ui.View):
                 if player_count < minimum:
                     await interaction.followup.send(f"전투를 시작하려면 캐릭터가 {minimum}명 이상 참가해야 해요.", ephemeral=True)
                     return
+                await registry.refresh_character_avatars(
+                    [member.character_value for member in session.participants if not member.enemy_id]
+                )
                 difficulty_count = sum(2 if member.is_pulp else 1 for member in session.participants if not member.enemy_id)
                 for member in session.participants:
                     randomize_raid_enemy(member, difficulty_count)

@@ -7905,13 +7905,15 @@ async def send_chat_response(message: discord.Message, content: str, *, flat: bo
 
 def parse_chat_choice_request(request_text: str) -> list[str] | None:
     marker = re.search(
-        r"(?:골라|선택\s*해)\s*(?:줘(?:요)?|주세요|줄래(?:요)?|주실래요?|줄\s*수\s*있(?:어|나요)(?:요)?)",
+        r"(?:골라줘|선택해줘)(?=$|[\s,，.!?！？~…])",
         request_text,
     )
     if marker is None:
         return None
 
     def split_choices(choice_text: str) -> list[str]:
+        # Text after "중에" or "중에서" is explanatory, not another option.
+        choice_text = re.split(r"\s+중(?:에|에서)\s*", choice_text, maxsplit=1)[0]
         # Keep the last sentence so unrelated text before the list is ignored.
         choice_text = re.split(r"[\n.!?！？;；:：]", choice_text)[-1].strip()
         choice_text = re.sub(

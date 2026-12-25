@@ -86,6 +86,7 @@ class KitchenRaidTests(unittest.TestCase):
             self.assertTrue(s.kitchen_state.success)
             self.assertEqual(s.kitchen_state.progress, 100)
             self.assertIn("먹을 수 있는지는 별개의 문제", k.ending(s))
+            s.message.edit.assert_awaited_with(content=k.ending(s), view=None, embeds=[], attachments=[])
         self.run_case(check)
 
     def test_intermission_gives_response_time_and_no_material_overlap(self):
@@ -453,6 +454,7 @@ class KitchenRaidTests(unittest.TestCase):
             self.assertTrue(await m.finish_combat_if_decided(s))
             self.assertFalse(s.kitchen_state.success)
             self.assertIn("주방 대피", k.ending(s))
+            s.message.edit.assert_awaited_with(content=k.ending(s), view=None, embeds=[], attachments=[])
         self.run_case(check)
 
 

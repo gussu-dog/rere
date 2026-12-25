@@ -331,8 +331,8 @@ async def finish_if_decided(session: Any) -> bool:
     session.phase = "finished"
     session.pending_attack = None
     m.combat_sessions.pop(session.channel_id, None)
-    if session.message:
-        await session.message.edit(content=ending(session), view=None)
+    if session.message is not None:
+        await m.edit_combat_message(session, content=ending(session), view=None, embeds=[], attachments=[])
     return True
 
 

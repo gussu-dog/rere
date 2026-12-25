@@ -26,6 +26,7 @@ import mafia_game
 import kitchen_raid as kitchen
 import forum_search
 import image_gallery
+import flat_link
 
 import aiohttp
 import discord
@@ -1726,6 +1727,15 @@ async def send_flat_response(
         if not interaction.response.is_done():
             await interaction.response.defer(thinking=True)
             deferred = True
+        if isinstance(view, ChoiceRetryView):
+            target = thread or channel
+            if await try_live_choice(target, view):
+                if deferred:
+                    try:
+                        await interaction.delete_original_response()
+                    except discord.HTTPException:
+                        pass
+                return True
         webhook = await get_flat_webhook(channel)
         send_options: dict[str, Any] = {"username": FLAT_DISPLAY_NAME, "wait": True}
         if thread is not None:
@@ -8099,7 +8109,36 @@ async def secret_roll_dice(interaction: discord.Interaction, expression: str) ->
     await roll_dice_command(interaction, expression, ephemeral=True)
 
 
+async def try_live_choice(channel, view: ChoiceRetryView) -> bool:
+    # Keep the original choices and retry permissions with Rere.
+    try:
+        prompt = await channel.send(flat_link.RETRY_PROMPT, silent=True)
+    except discord.HTTPException:
+        return False
+    if await flat_link.request_flat(bot, prompt, flat_link.CHOICE, (flat_link.CHOICE_LINE,)):
+        try:
+            await prompt.edit(view=view)
+        except discord.HTTPException:
+            try:
+                await channel.send(flat_link.RETRY_PROMPT, view=view)
+            except discord.HTTPException:
+                print("Flat answered but the choice retry button was unavailable.")
+        return True
+    try:
+        await prompt.delete()
+    except discord.HTTPException:
+        pass
+    return False
+
+
 async def send_chat_response(message: discord.Message, content: str, *, flat: bool) -> None:
+    if flat:
+        if content in FLAT_CHEER_MESSAGES:
+            signal, lines = flat_link.CHEER, FLAT_CHEER_MESSAGES
+        else:
+            signal, lines = flat_link.FORTUNE, FLAT_FORTUNE_MESSAGES
+        if await flat_link.request_flat(bot, message, signal, lines):
+            return
     content = f"{message.author.mention} {content}"
     allowed_mentions = discord.AllowedMentions(
         everyone=False,
@@ -8162,6 +8201,36 @@ def parse_chat_choice_request(request_text: str) -> list[str] | None:
     return None
 
 
+RERE_CHAT_REPLIES = {
+    "사랑해": ("레레도 사랑해요! 헤헤!",),
+    "바보": ("레레는 똑똑한데요…!",),
+    "배고파": ("레레도요! …아, 레레는 입이 없네요!",),
+    "잘자": ("좋은 꿈 꾸세요! 레레가 지켜보고 있을게요!",),
+    "안녕": ("안녕하세요! 오늘도 만나서 반가워요!",),
+    "고마워": ("에헴! 레레가 제법 쓸모있죠?",),
+    "심심해": (
+        "레레랑 가위바위보 해요! 먼저 하나 정하고 `레레야 가위, 바위, 보 골라줘`라고 해 주세요!",
+        "홀짝 맞히기 어때요? 홀수인지 짝수인지 먼저 찍고 `레레야 1d6`으로 확인해 봐요!",
+        "세 번 안에 1을 띄울 수 있을까요? `레레야 1d100`으로 도전해 봐요!",
+        "오늘은 누가 뭘 하고 있을까요? `/관찰`로 레레가 살짝 보고 올게요!",
+        "캐릭터가 지금 무슨 생각을 할까요? `/메시지`에 `oO(배고파…)`처럼 속마음을 적어 봐요!",
+        "레레랑 요리해요! `/모의전투`에서 레이드를 고르고 ‘레레의 완벽한 식사’를 찾아 주세요!",
+        "가장 센 무기로 한 번에 얼마나 때릴 수 있을까요? `/모의전투` 레이드에서 연습용 허수아비를 골라 봐요!",
+        "오늘의 운세가 어떤지 한번 볼까요? `레레야 운세 봐줘`라고 불러 주세요!",
+    ),
+    "뭐해": (
+        "여러분을 관찰하고 있었어요!",
+        "주사위에 있는 점을 세고 있었어요! 어라, 어디까지 셌더라…?",
+        "해물크림파스타 만드는 법을 공부하고 있었어요!",
+        "플랫한테 웃는 법을 가르쳐 주고 있었어요! 아직 멀었어요!",
+        "오늘은 누가 레레를 제일 먼저 부르나 기다리고 있었어요!",
+        "방금 주사위를 굴렸는데요… 책상 밑으로 들어갔어요!",
+        "간식 고르고 있었어요! 레레 대신 드셔 주실래요?",
+        "플랫 흉내를 내고 있었어요! …보시다시피 근무 중입니다.",
+    ),
+}
+
+
 async def on_chat_rere_request(message: discord.Message) -> None:
     if message.author.bot or message.webhook_id is not None or message.guild is None:
         return
@@ -8170,7 +8239,16 @@ async def on_chat_rere_request(message: discord.Message) -> None:
     if prefix is None:
         return
     request_text = content[prefix.end():]
-    if not request_text.strip(" \t\r\n,，.!?！？~…"):
+    greeting = "".join(request_text.strip(" \t\r\n,，.!?！？~…").split())
+    if re.fullmatch(r"(?:나랑|나는|나|너무|진짜|정말|완전|좀|같이)*(?:심심해|심심하다|놀자|놀아줘)", greeting):
+        greeting = "심심해"
+    if greeting in RERE_CHAT_REPLIES:
+        await message.channel.send(random.choice(RERE_CHAT_REPLIES[greeting]))
+        return
+    if not greeting:
+        if request_text.count("!") + request_text.count("！") >= 3:
+            await message.channel.send("앗, 죄송해요!!")
+            return
         await message.channel.send(
             random.choice(
                 (

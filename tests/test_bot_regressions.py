@@ -11,6 +11,52 @@ import main as m
 import mafia_game as mafia
 
 
+class RereChatTests(unittest.IsolatedAsyncioTestCase):
+    async def test_shouted_name(self):
+        send = AsyncMock()
+        msg = NS(author=NS(bot=False), webhook_id=None, guild=NS(), channel=NS(send=send))
+        for suffix, apologizes in (("!!", False), ("!!!", True), ("!！！", True), ("!!!!!!!!!", True), ("!!! 사랑해", False)):
+            msg.content = "레레야" + suffix
+            await m.on_chat_rere_request(msg)
+            send.assert_awaited_once()
+            self.assertEqual(send.await_args.args[0] == "앗, 죄송해요!!", apologizes)
+            send.reset_mock()
+
+    async def test_play_suggestions(self):
+        send = AsyncMock()
+        msg = NS(author=NS(bot=False), webhook_id=None, guild=NS(), channel=NS(send=send))
+        for phrase in ("심심해", "나 심심해", "나 진짜 너무 심심하다", "놀자", "나랑 놀아 줘", "같이 놀자"):
+            msg.content = f"레레야 {phrase}!"
+            with patch.object(m.random, "choice", side_effect=lambda lines: lines[-1]) as choose:
+                await m.on_chat_rere_request(msg)
+                choose.assert_called_once_with(m.RERE_CHAT_REPLIES["심심해"])
+                send.assert_awaited_once_with(m.RERE_CHAT_REPLIES["심심해"][-1])
+            send.reset_mock()
+        msg.content = "레레야 안 심심해"
+        await m.on_chat_rere_request(msg)
+        send.assert_not_awaited()
+
+    async def test_short_replies(self):
+        send = AsyncMock()
+        msg = NS(author=NS(bot=False), webhook_id=None, guild=NS(), channel=NS(send=send))
+        for phrase in ("사랑해", "바보", "배고파", "잘 자", "안녕", "고마워"):
+            msg.content = f"레레야, {phrase}!"
+            await m.on_chat_rere_request(msg)
+            send.assert_awaited_once_with(m.RERE_CHAT_REPLIES[phrase.replace(" ", "")][0])
+            send.reset_mock()
+        msg.content = "레레야 뭐 해?"
+        with patch.object(m.random, "choice", side_effect=lambda lines: lines[-1]) as choose:
+            await m.on_chat_rere_request(msg)
+            choose.assert_called_once_with(m.RERE_CHAT_REPLIES["뭐해"])
+            send.assert_awaited_once_with(m.RERE_CHAT_REPLIES["뭐해"][-1])
+        send.reset_mock()
+        msg.content = "레레야 안녕, 잘자 중에 골라줘"
+        with patch.object(m, "send_chat_response", new_callable=AsyncMock) as reply:
+            await m.on_chat_rere_request(msg)
+            reply.assert_awaited_once()
+            send.assert_not_awaited()
+
+
 class RegistryTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()

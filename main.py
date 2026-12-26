@@ -5292,7 +5292,8 @@ class CombatActionView(discord.ui.View):
             button = discord.ui.Button(label="돌아가기", style=discord.ButtonStyle.secondary, row=4)
             button.callback = self.go_back
             self.add_item(button)
-        button = discord.ui.Button(label="기권", style=discord.ButtonStyle.danger, row=4)
+        button = discord.ui.Button(label="기권", style=discord.ButtonStyle.danger, row=4,
+                                   custom_id=flat_link.roster_button(p.user_id for p in session.participants if not p.enemy_id))
         button.callback = self.request_forfeit
         self.add_item(button)
         if session.mode == "레이드":

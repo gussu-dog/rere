@@ -8,6 +8,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 
 import discord
+import flat_link
 from discord import app_commands
 
 MAFIA = {"마피아", "스파이", "해커"}
@@ -1058,7 +1059,9 @@ class GameView(MafiaView):
         for label in labels:
             button = discord.ui.Button(
                 label=label, row=0 if len(self.children) < 4 else 1,
-                custom_id=f"mafia:{game.channel_id}:{game.revision}:{game.discussion_round}:{label}",
+                custom_id=(flat_link.roster_button(p.owner_id for p in game.players.values())
+                           if label == "내 단서 / 결과" else None)
+                          or f"mafia:{game.channel_id}:{game.revision}:{game.discussion_round}:{label}",
             )
             button.callback = self.callback_for(label)
             if label == "행동":

@@ -2,12 +2,26 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import secrets
 import logging
 
 import aiohttp
 import discord
 
 FLAT_ID = 1585737653830025312
+
+
+def roster_button(owners):
+    """Unordered, per-panel attendance tags. No character or role mapping."""
+    ids = set(owners)
+    if not 1 <= len(ids) <= 8 or not all(ids):
+        return None
+    salt = secrets.token_hex(6)
+    tags = sorted(hashlib.blake2s(f"{salt}:{uid}".encode(), digest_size=5).hexdigest() for uid in ids)
+    return "flat1:" + salt + "".join(tags)
+
+
 RERE_ID = 1354795288120004684
 CHEER = "💪"
 FORTUNE = "🔮"

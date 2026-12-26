@@ -13,6 +13,7 @@ import re
 import subprocess
 import tempfile
 import time
+import unicodedata
 import zipfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field, replace
@@ -22,6 +23,8 @@ from typing import Any, BinaryIO
 from urllib.parse import quote
 
 import whispers
+import scheduled_messages
+import insanity
 import mafia_game
 import kitchen_raid as kitchen
 import forum_search
@@ -81,6 +84,35 @@ COMBAT_SHEET_NAME_LABELS = {
     SORTED_TABLE_SPREADSHEET_ID: "펄프",
     TRACKING_SPREADSHEET_ID: "추적",
     PRECONFIGURED_SPREADSHEETS[3][0]: "위초",
+}
+EMOTE_FALLBACKS = {
+    PRECONFIGURED_SPREADSHEETS[0][0]: {
+        "샤벨": "saber", "시몬": "simon", "에스더": "esther", "일리아나": "Iliana",
+    },
+    SORTED_TABLE_SPREADSHEET_ID: {
+        "해": "C_Sun", "볼레로": "C_Bolero",
+        "얀": "C_Jan", "플레쳐": "C_Fletcher", "딜리아": "C_Delia",
+        "유즈모/서하람": "C_Usemo", "케일리": "C_Kaylee", "보랙스": "C_Borax",
+        "비아(심층)": "C_Via", "아이린": "C_Irene", "카렌": "C_Karen",
+        "피에르": "C_Pierre", "아덴": "C_Arden", "로라": "C_Laura",
+    },
+    TRACKING_SPREADSHEET_ID: {
+        "딜리아": "T_Delia", "텐카": "T_Tenka", "에스더": "T_esther",
+        "아덴": "T_Arden", "플레쳐": "T_Fletcher", "올리브": "T_Olive",
+        "아이린": "T_Irene", "로라": "T_Laura", "비아": "T_VIA",
+    },
+    PRECONFIGURED_SPREADSHEETS[3][0]: {
+        "플레쳐": "Fletcher", "올리브": "Olive", "아이린": "Irene",
+    },
+}
+EMOTE_ALIASES = {"유즈모/서하람": ("유즈모", "서하람"), "비아(심층)": ("비아",)}
+CHAT_EMOTE_OVERRIDES = {
+    (SORTED_TABLE_SPREADSHEET_ID, "가마기"): (("라반", "까마귀", "까마기"), ("waguwagu", "_Ravan_GiveMeIt")),
+}
+CHAT_EXTRA_EMOTES = {
+    "딜리아": ("why_not", "_Other_Delia"),
+    "아덴": ("kirakira", "y_somden"),
+    "얀": ("_jan_",),
 }
 EXCLUDED_TABS = {"가나다순 정렬 백지시트", "공지"}
 CHARACTERISTIC_NAMES = {"근력", "민첩", "정신", "건강", "외모", "교육", "크기", "지능", "행운", "이성"}
@@ -437,6 +469,7 @@ class SheetRegistry:
         self._configured_sheets: list[RegisteredSpreadsheet] | None = None
         self._catalog_retry_at = 0.0
         self._skill_cache: dict[str, CachedSkillData] = {}
+        self.emote_keys: dict[tuple[str, str], str | None] = {}
         self._skill_locks: dict[str, asyncio.Lock] = {}
         self.avatar_cache_dir = data_dir / "character-avatars"
         self.avatar_cache_dir.mkdir(parents=True, exist_ok=True)
@@ -770,12 +803,31 @@ class SheetRegistry:
         data = await self._get_skill_data(character_value)
         return data.magic_points if data else None
 
+    async def preload_emote_keys(self) -> None:
+        for sheet in self._configured_sheets or []:
+            sid = sheet.spreadsheet_id
+            tabs = [tab for tab in sheet.tabs if (sid, tab) not in self.emote_keys]
+            url = f"https://sheets.googleapis.com/v4/spreadsheets/{quote(sid, safe='')}/values:batchGet"
+            for start in range(0, len(tabs), 25):
+                batch = tabs[start:start + 25]
+                params = [("ranges", "'" + tab.replace("'", "''") + "'!A1") for tab in batch]
+                try:
+                    result = await self._get_json(url, params + [("key", self.api_key)])
+                except SheetError:
+                    print("Character emoji preload skipped a batch.")
+                    continue
+                for tab, cells in zip(batch, result.get("valueRanges", [])):
+                    self.emote_keys.setdefault((sid, tab), self.character_emote_key(sid, tab, [cells]))
+
     async def get_character_emote_name(self, character_value: str, succeeded: bool) -> str | None:
         data = await self._get_skill_data(character_value)
         if not data or not data.emote_key:
             return None
-        outcome = "P" if succeeded else "N"
-        sheet_marker, separator, character_marker = data.emote_key.partition("_")
+        return self.emote_name(data.emote_key, "P" if succeeded else "N")
+
+    @staticmethod
+    def emote_name(key: str, outcome: str) -> str:
+        sheet_marker, separator, character_marker = key.partition("_")
         if separator and character_marker:
             return f"{sheet_marker}_{outcome}_{character_marker}"
         return f"{outcome}_{sheet_marker}"
@@ -817,7 +869,8 @@ class SheetRegistry:
             sanity_value = self._parse_sanity_value(value_ranges)
             if sanity_value is not None and not has_casefold_key(values, "이성"):
                 values["이성"] = sanity_value
-            emote_key = self._parse_emote_key(value_ranges)
+            emote_key = self.character_emote_key(spreadsheet_id, tab, value_ranges)
+            self.emote_keys[spreadsheet_id, tab] = emote_key
             occupation = self._parse_occupation(value_ranges)
             weapons = self._parse_combat_weapons(value_ranges, use_sorted_table)
             cached = CachedSkillData(values, invested_points, emote_key, occupation, time.monotonic() + 60, weapons,
@@ -851,6 +904,17 @@ class SheetRegistry:
         if index >= len(value_ranges):
             return []
         return [[str(cell).strip() for cell in row] for row in value_ranges[index].get("values", [])]
+
+    @classmethod
+    def character_emote_key(cls, sid: str, tab: str, ranges: list[dict[str, Any]]) -> str | None:
+        key = cls._parse_emote_key(ranges)
+        # These A1 cells contain unrelated sheet data. A later explicit code still wins.
+        if key and (sid, tab, key) not in {
+            (SORTED_TABLE_SPREADSHEET_ID, "비아(심층)", "e"),
+            (PRECONFIGURED_SPREADSHEETS[3][0], "아이린", "40"),
+        }:
+            return key
+        return EMOTE_FALLBACKS.get(sid, {}).get(tab)
 
     @classmethod
     def _parse_emote_key(cls, value_ranges: list[dict[str, Any]]) -> str | None:
@@ -1340,6 +1404,7 @@ class MessageWebhookPoolSlot:
 
 intents = discord.Intents.none()
 intents.guilds = True
+intents.emojis_and_stickers = True
 intents.messages = True
 intents.message_content = True
 bot = commands.Bot(command_prefix=commands.when_mentioned, intents=intents)
@@ -8083,6 +8148,43 @@ async def arbitrary_check(interaction: discord.Interaction, skill_value: app_com
     await send_response(interaction, f"**임의 판정 ({skill_value})**\n> 1d100 [{roll}]이 나와서 ***{result}*** {ending}")
 
 
+@bot.tree.command(name="광기판정", description="실시간 또는 요약으로 광기의 종류를 굴려드릴게요!")
+@app_commands.rename(mode="방식")
+@app_commands.choices(mode=[app_commands.Choice(name=name, value=name) for name in insanity.TABLES])
+@app_commands.describe(mode="장면을 진행 중이면 실시간, 혼자 겪은 일을 돌아볼 때는 요약을 골라 주세요.")
+async def insanity_check(interaction: discord.Interaction, mode: app_commands.Choice[str]) -> None:
+    result = insanity.Result(mode.value)
+    view = insanity.RerollView(interaction.user.id, result) if result.name in insanity.DETAILS else None
+    await send_response(interaction, result.render(), view=view)
+
+
+LEG_LOCATIONS = ("발가락", "발", "발목", "종아리", "정강이", "무릎", "허벅지", "허벅지", "허벅지", "고관절")
+ARM_LOCATIONS = ("손가락", "손", "손목", "전완", "전완", "팔꿈치", "상완", "상완", "어깨", "어깨")
+HIT_LOCATIONS = (
+    (3, "오른다리", LEG_LOCATIONS),
+    (6, "왼다리", LEG_LOCATIONS),
+    (10, "배", ("아랫배", "아랫배", "골반", "왼쪽 옆구리", "오른쪽 옆구리", "복부 중앙", "복부 중앙", "윗배", "윗배", "허리")),
+    (15, "가슴", ("쇄골", "명치", "왼쪽 가슴", "왼쪽 가슴", "오른쪽 가슴", "오른쪽 가슴", "왼쪽 갈비뼈", "오른쪽 갈비뼈", "흉골", "등")),
+    (17, "오른팔", ARM_LOCATIONS),
+    (19, "왼팔", ARM_LOCATIONS),
+    (20, "머리", ("정수리", "이마", "관자놀이", "눈", "코", "귀", "뺨", "입", "턱", "목", "뒤통수", "목덜미")),
+)
+
+
+@bot.tree.command(name="부위판정", description="어느 부위에 명중했는지 굴려드릴게요!")
+async def hit_location(interaction: discord.Interaction) -> None:
+    roll = random.randint(1, 20)
+    _, area, options = next(entry for entry in HIT_LOCATIONS if roll <= entry[0])
+    subroll = random.randint(1, len(options))
+    detail = options[subroll - 1]
+    dice = [f"1d20 [{roll}]", f"1d{len(options)} [{subroll}]"]
+    if detail in {"쇄골", "관자놀이", "눈", "귀", "뺨"}:
+        side = random.randint(1, 2)
+        dice.append(f"1d2 [{side}]")
+        detail = ("오른쪽 " if side == 1 else "왼쪽 ") + detail
+    await send_response(interaction, f"**부위판정**\n> {' · '.join(dice)}\n> **{area} ({detail})**")
+
+
 def format_dice_roll_result(expression: str) -> str:
     total, rolls = DiceExpressionEvaluator(expression).evaluate()
     dice_results = " + ".join(rolls) if rolls else f"계산값 [{format_decimal(total)}]"
@@ -8236,6 +8338,47 @@ RERE_CHAT_REPLIES = {
 rere_duo = duo_chat.Dialogue(duo_chat.RERE)
 
 
+def standalone_name(text: str, name: str) -> bool:
+    def boundary(char: str) -> bool:
+        return not char or char.isspace() or (char != "_" and unicodedata.category(char).startswith("P"))
+
+    start = text.find(name)
+    while start >= 0 and name:
+        end = start + len(name)
+        if boundary(text[max(0, start - 1):start]) and boundary(text[end:end + 1]):
+            return True
+        start = text.find(name, start + 1)
+    return False
+
+
+async def react_to_character(message: discord.Message) -> None:
+    if not registry.emote_keys or duo_chat.DIRECT_CALL.match(message.content.lstrip()):
+        return
+    if message.type not in (discord.MessageType.default, discord.MessageType.reply):
+        return
+    matches = []
+    for ref, key in registry.emote_keys.items():
+        tab = ref[1].strip()
+        aliases, custom = CHAT_EMOTE_OVERRIDES.get(ref, (EMOTE_ALIASES.get(tab, ()), ()))
+        extra = CHAT_EXTRA_EMOTES.get(tab, ())
+        if (key or custom or extra) and any(standalone_name(message.content, name) for name in (tab, *aliases)):
+            standard = tuple(registry.emote_name(key, outcome) for outcome in "PNJ") if key else ()
+            matches.append((custom or standard) + extra)
+    if not matches or random.random() >= 0.10:
+        return
+    available = {emoji.name.casefold(): emoji for emoji in message.guild.emojis if emoji.is_usable()}
+    candidates = []
+    for names in matches:
+        options = [available[name.casefold()] for name in names if name.casefold() in available]
+        if options:
+            candidates.append(options)
+    if candidates:
+        try:
+            await message.add_reaction(random.choice(random.choice(candidates)))
+        except (discord.HTTPException, aiohttp.ClientError, asyncio.TimeoutError):
+            pass
+
+
 async def on_chat_rere_request(message: discord.Message) -> None:
     if await rere_duo.handle(message, pick_busy=lambda: random.choice(RERE_CHAT_REPLIES["뭐해"])):
         return
@@ -8243,6 +8386,7 @@ async def on_chat_rere_request(message: discord.Message) -> None:
     prefix = re.match(r"^레레야(?=$|[\s,，.!?！？~…])", content, re.IGNORECASE)
     if prefix is None:
         await duo_chat.react_to_name(message, duo_chat.RERE)
+        await react_to_character(message)
         return
     request_text = content[prefix.end():]
     greeting = "".join(request_text.strip(" \t\r\n,，.!?！？~…").split())
@@ -8707,6 +8851,7 @@ async def on_ready() -> None:
             await sync_guild_commands(guild)
         except Exception as exc:
             print(f"Command registration failed for guild ({type(exc).__name__}).")
+    await registry.preload_emote_keys()
 
 
 @bot.event
@@ -8728,6 +8873,7 @@ async def main() -> None:
 
 
 whispers.install(bot, registry.selections_path.parent)
+scheduled_messages.install(bot, registry.selections_path.parent)
 mafia_game.install(bot, registry)
 forum_warm_complete = forum_search.install(bot, registry.selections_path.parent)
 image_gallery.install(bot, registry.selections_path.parent, forum_warm_complete)

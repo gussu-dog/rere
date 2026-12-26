@@ -11,7 +11,145 @@ import main as m
 import mafia_game as mafia
 
 
+class HitLocationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_all_locations(self):
+        areas = ["오른다리"] * 3 + ["왼다리"] * 3 + ["배"] * 4 + ["가슴"] * 5 + ["오른팔"] * 2 + ["왼팔"] * 2 + ["머리"]
+        with patch.object(m, "send_response") as send:
+            for roll, area in enumerate(areas, 1):
+                sides = 12 if roll == 20 else 10
+                for subroll in range(1, sides + 1):
+                    paired = (area == "가슴" and subroll == 1) or (area == "머리" and subroll in (3, 4, 6, 7))
+                    with patch.object(m.random, "randint", side_effect=[roll, subroll, 2]) as dice:
+                        await m.hit_location.callback(NS())
+                    expected = [(1, 20), (1, sides)] + ([(1, 2)] if paired else [])
+                    self.assertEqual([c.args for c in dice.call_args_list], expected)
+                    result = send.await_args.args[1]
+                    self.assertIn(f"**{area} (", result)
+                    self.assertEqual("1d2 [2]" in result, paired)
+
+    async def test_specific_hits(self):
+        for rolls, label in [([17, 3], "오른팔 (손목)"), ([8, 5], "배 (오른쪽 옆구리)"),
+                             ([13, 10], "가슴 (등)"), ([20, 4, 2], "머리 (왼쪽 눈)"),
+                             ([20, 6, 1], "머리 (오른쪽 귀)"), ([20, 10], "머리 (목)"),
+                             ([20, 11], "머리 (뒤통수)"), ([20, 12], "머리 (목덜미)")]:
+            with patch.object(m.random, "randint", side_effect=rolls), patch.object(m, "send_response") as send:
+                await m.hit_location.callback(NS())
+            self.assertIn(f"**{label}**", send.await_args.args[1])
+
+
+class InsanityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_realtime_rolls_kind_then_turns(self):
+        mode = m.app_commands.Choice(name="실시간", value="실시간")
+        with patch.object(m.random, "randint", side_effect=[7, 3]) as dice, patch.object(m, "send_response") as send:
+            await m.insanity_check.callback(NS(), mode)
+        self.assertEqual([c.args for c in dice.call_args_list], [(1, 10), (1, 10)])
+        result = send.await_args.args[1]
+        self.assertIn("[7] → **필사적인 도주**", result)
+        self.assertIn("[3] → **3턴**", result)
+
+    async def test_summary_rolls_hours_for_every_outcome(self):
+        mode = m.app_commands.Choice(name="요약", value="요약")
+        labels = ("기억상실", "도난", "부상", "폭력", "사상/신념", "중요한 사람들", "시설 감금", "필사적인 도주", "공포증", "집착증")
+        for number, label in enumerate(labels, 1):
+            hours = 11 - number
+            with patch.object(m.random, "randint", side_effect=[number, hours]) as dice, patch.object(m, "send_response") as send:
+                await m.insanity_check.callback(NS(user=NS(id=3)), mode)
+            self.assertEqual([c.args for c in dice.call_args_list], [(1, 10), (1, 10)])
+            self.assertIn(f"[{number}] → **{label}**", send.await_args.args[1])
+            self.assertIn(f"**{hours}시간**", send.await_args.args[1])
+            self.assertEqual(send.await_args.kwargs["view"] is not None, number >= 9)
+            self.assertNotIn("턴", send.await_args.args[1])
+
+    async def test_all_details_and_reroll(self):
+        for mode in ("실시간", "요약"):
+            for kind in range(1, 11):
+                with patch.object(m.random, "randint", side_effect=[kind, 6]):
+                    result = m.insanity.Result(mode)
+                self.assertIn(result.name, result.render())
+                if not result.options:
+                    continue
+                size = 100 if kind >= 9 else 6
+                self.assertEqual(len(result.options), size)
+                self.assertEqual(len({option.partition(" · ")[0] for option in result.options}), size)
+                for i, description in enumerate(result.options):
+                    result.detail = i
+                    text = result.render()
+                    self.assertIn(f"1d{size} [{i+1}]", text)
+                    for part in description.split(" · "):
+                        self.assertIn(part, text)
+                if kind < 9:
+                    continue
+                view = m.insanity.RerollView(3, result)
+                it = NS(user=NS(id=4), response=NS(send_message=AsyncMock(), defer=AsyncMock()),
+                        edit_original_response=AsyncMock())
+                self.assertFalse(await view.interaction_check(it))
+                it.user.id = 3
+                self.assertTrue(await view.interaction_check(it))
+                await view.reroll.callback(it)
+                self.assertNotEqual(result.detail, size - 1)
+                self.assertEqual((result.kind, result.duration, result.mode), (kind, 6, mode))
+                it.edit_original_response.assert_awaited_once_with(content=result.render(), view=view)
+
+
 class RereChatTests(unittest.IsolatedAsyncioTestCase):
+    async def test_extra_reactions_keep_sheet_emojis(self):
+        for name, key, extra in (("딜리아", "Delia", ["why_not", "_Other_Delia"]),
+                                 ("아덴", "Arden", ["kirakira", "y_somden"]),
+                                 ("얀", "Jan", ["_jan_"])):
+            emojis = [NS(name=n, is_usable=lambda: True) for n in ["P_" + key, "C_N_" + key, *extra]]
+            msg = NS(content=name, guild=NS(emojis=emojis), type=m.discord.MessageType.default, add_reaction=AsyncMock())
+            keys = {("original", name): key, ("pulp", name): "C_" + key}
+            with patch.object(m.registry, "emote_keys", keys), patch.object(m.random, "random", return_value=0), \
+                    patch.object(m.random, "choice", side_effect=lambda options: options[-1]) as pick:
+                await m.react_to_character(msg)
+                self.assertEqual(pick.call_args_list[0].args[0], [[e, *emojis[2:]] for e in emojis[:2]])
+                msg.add_reaction.assert_awaited_once_with(emojis[-1])
+
+    async def test_ravan_names_use_one_pair_of_chat_emojis(self):
+        emojis = [NS(name=name, is_usable=lambda: True) for name in ("waguwagu", "_Ravan_GiveMeIt")]
+        msg = NS(guild=NS(emojis=emojis), type=m.discord.MessageType.default, add_reaction=AsyncMock())
+        keys = {(m.SORTED_TABLE_SPREADSHEET_ID, "가마기"): None}
+        with patch.object(m.registry, "emote_keys", keys), patch.object(m.random, "random", return_value=0) as roll:
+            for msg.content in ("가마기", "라반!", "까마귀", "까마기", "가마기 라반 까마귀 까마기"):
+                with patch.object(m.random, "choice", side_effect=lambda options: options[-1]) as pick:
+                    await m.react_to_character(msg)
+                    self.assertEqual(pick.call_args_list[0].args[0], [emojis])
+                msg.add_reaction.assert_awaited_once_with(emojis[1])
+                msg.add_reaction.reset_mock()
+            msg.content = "까마귀가 라반이야"
+            await m.react_to_character(msg)
+            msg.add_reaction.assert_not_awaited()
+            self.assertEqual(roll.call_count, 5)
+
+    async def test_chat_only_emoji_and_alias(self):
+        emoji = NS(name="C_J_Via", is_usable=lambda: True)
+        msg = NS(content="오늘 비아 어때?", guild=NS(emojis=[emoji]), type=m.discord.MessageType.default,
+                 add_reaction=AsyncMock())
+        with patch.object(m.registry, "emote_keys", {("pulp", "비아(심층)"): "C_Via"}), patch.object(m.random, "random", return_value=0):
+            await m.react_to_character(msg)
+        msg.add_reaction.assert_awaited_once_with(emoji)
+
+    def test_standalone_character_names(self):
+        for text in ("얀", "얀!", "오늘 얀 진짜", "얀, 로라", "‘얀’", "얀이랑 얀"):
+            self.assertTrue(m.standalone_name(text, "얀"), text)
+        for text in ("얀이", "하얀색", "얀한테", "얀_로라", "얀ㅋㅋㅋ"):
+            self.assertFalse(m.standalone_name(text, "얀"), text)
+        self.assertFalse(m.standalone_name("딜리아ㅋㅋㅋ", "딜리아"))
+
+    async def test_one_roll_for_duplicate_names(self):
+        keys = {("pulp", "얀"): "P_Yan", ("other", "얀"): "C_Yan", ("other", "로라"): "Laura"}
+        emojis = [NS(name=name, is_usable=lambda: True) for name in ("P_P_Yan", "P_N_Yan", "C_P_Yan")]
+        msg = NS(author=NS(bot=False), guild=NS(emojis=emojis), webhook_id=None, add_reaction=AsyncMock(),
+                 type=m.discord.MessageType.default, content="얀, 얀! 로라")
+        with patch.object(m.registry, "emote_keys", keys), patch.object(m.random, "random", side_effect=[0.1, 0.099]) as roll:
+            await m.on_chat_rere_request(msg)
+            msg.add_reaction.assert_not_awaited()
+            with patch.object(m.random, "choice", side_effect=lambda items: items[-1]) as pick:
+                await m.on_chat_rere_request(msg)
+                self.assertEqual(pick.call_args_list[0].args[0], [emojis[:2], emojis[2:]])
+            msg.add_reaction.assert_awaited_once_with(emojis[2])
+            self.assertEqual(roll.call_count, 2)
+
     async def test_flat_conversation(self):
         channel = MagicMock(id=100, send=AsyncMock())
         channel.history.return_value.__aiter__.return_value = []
@@ -81,6 +219,28 @@ class RereChatTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RegistryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_sheet_specific_emote_defaults(self):
+        r = self.registry
+        pulp = m.SORTED_TABLE_SPREADSHEET_ID
+        self.assertEqual(r.character_emote_key(pulp, "얀", []), "C_Jan")
+        self.assertEqual(r.character_emote_key(pulp, "얀", [{"values": [["Override"]]}]), "Override")
+        self.assertEqual(r.character_emote_key(pulp, "비아(심층)", [{"values": [["e"]]}]), "C_Via")
+        self.assertEqual(r.character_emote_key(m.PRECONFIGURED_SPREADSHEETS[3][0], "아이린", [{"values": [["40"]]}]), "Irene")
+        self.assertEqual(r.character_emote_key(m.TRACKING_SPREADSHEET_ID, "딜리아", []), "T_Delia")
+        r._get_skill_data = AsyncMock(return_value=NS(emote_key="C_Jan"))
+        self.assertEqual(await r.get_character_emote_name("얀", True), "C_P_Jan")
+        self.assertEqual(await r.get_character_emote_name("얀", False), "C_N_Jan")
+
+    async def test_preload_only_a1(self):
+        registry = self.registry
+        registry._configured_sheets = [m.RegisteredSpreadsheet("sheet", "test", ["얀", "로라"])]
+        registry._get_json = AsyncMock(return_value={"valueRanges": [{"values": [["C_Yan"]]}, {}]})
+        await registry.preload_emote_keys()
+        await registry.preload_emote_keys()
+        registry._get_json.assert_awaited_once()
+        self.assertEqual(registry._get_json.await_args.args[1][:-1], [("ranges", "'얀'!A1"), ("ranges", "'로라'!A1")])
+        self.assertEqual(registry.emote_keys, {("sheet", "얀"): "C_Yan", ("sheet", "로라"): None})
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

@@ -9,6 +9,25 @@ import aiohttp
 
 RERE = 1354795288120004684
 FLAT = 1585737653830025312
+MENTION_REACTIONS = {
+    RERE: ("레레", 0.20, ("👀", "😊", "👋", "✨"), (60, 20, 10, 10)),
+    FLAT: ("플랫", 0.05, ("👀", "👍", "🫡"), (70, 20, 10)),
+}
+DIRECT_CALL = re.compile(r"^(?:/|(?:레레야|플랫아|플랫)(?=$|[\s,，.!?！？~…:])|<@!?(?:%d|%d)>)" % (RERE, FLAT))
+
+
+async def react_to_name(msg, own_id):
+    name, chance, emojis, weights = MENTION_REACTIONS[own_id]
+    if name not in msg.content or DIRECT_CALL.match(msg.content.lstrip()):
+        return
+    if msg.type not in (discord.MessageType.default, discord.MessageType.reply) or random.random() >= chance:
+        return
+    try:
+        await msg.add_reaction(random.choices(emojis, weights=weights)[0])
+    except (discord.HTTPException, aiohttp.ClientError, asyncio.TimeoutError):
+        pass  # A missing permission or deleted message needs no chat notification.
+
+
 LAUGH = "플랫한테 웃는 법을 가르쳐 주고 있었어요! 아직 멀었어요!"
 WAIT = 2.0
 DIALOGUES = {

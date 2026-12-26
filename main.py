@@ -8241,6 +8241,7 @@ async def on_chat_rere_request(message: discord.Message) -> None:
     content = message.content.strip()
     prefix = re.match(r"^레레야(?=$|[\s,，.!?！？~…])", content, re.IGNORECASE)
     if prefix is None:
+        await duo_chat.react_to_name(message, duo_chat.RERE)
         return
     request_text = content[prefix.end():]
     greeting = "".join(request_text.strip(" \t\r\n,，.!?！？~…").split())

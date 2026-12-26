@@ -10,6 +10,23 @@ import duo_chat as duo
 
 
 class DuoTests(unittest.IsolatedAsyncioTestCase):
+    async def test_rere_name_reaction(self):
+        msg = NS(content="이거 레레한테 시켜볼까?", author=NS(bot=False), guild=NS(),
+                 webhook_id=None, type=discord.MessageType.reply, add_reaction=AsyncMock())
+        with patch.object(duo.random, "random", side_effect=[0.20, 0.199]):
+            await m.on_chat_rere_request(msg)
+            msg.add_reaction.assert_not_awaited()
+            await m.on_chat_rere_request(msg)
+        msg.add_reaction.assert_awaited_once()
+        self.assertIn(msg.add_reaction.await_args.args[0], ("👀", "😊", "👋", "✨"))
+        with patch.object(duo.random, "random", return_value=0):
+            for msg.content in ("플랫아 레레 귀엽지?", "/검색 레레", "레레야 테스트", "오늘 플랫 봤어?"):
+                await m.on_chat_rere_request(msg)
+            msg.content = "레레 열일하네"
+            msg.author = NS(bot=True, id=123)
+            await m.on_chat_rere_request(msg)
+        msg.add_reaction.assert_awaited_once()
+
     async def test_flat_can_stay_quiet(self):
         flat = duo.Dialogue(duo.FLAT)
         msg = NS(id=1, channel=NS(id=11), author=NS(bot=False), content="레레야!!!",

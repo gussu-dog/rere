@@ -29,6 +29,16 @@ async def react_to_name(msg, own_id):
 
 
 LAUGH = "플랫한테 웃는 법을 가르쳐 주고 있었어요! 아직 멀었어요!"
+BUSY_LINES = (
+    "여러분을 관찰하고 있었어요!",
+    "주사위에 있는 점을 세고 있었어요! 어라, 어디까지 셌더라…?",
+    "해물크림파스타 만드는 법을 공부하고 있었어요!",
+    LAUGH,
+    "오늘은 누가 레레를 제일 먼저 부르나 기다리고 있었어요!",
+    "방금 주사위를 굴렸는데요… 책상 밑으로 들어갔어요!",
+    "간식 고르고 있었어요! 레레 대신 드셔 주실래요?",
+    "플랫 흉내를 내고 있었어요! …보시다시피 근무 중입니다.",
+)
 WAIT = 2.0
 DIALOGUES = {
     "sorry": ("앗, 죄송해요!! T^T", "레레 선배의 잘못이 아닙니다."),
@@ -83,11 +93,28 @@ class Dialogue:
         self.pending = {}
         self.early = {}
         self.seen = deque(maxlen=512)
+        self.expected = {}
+        self.consumed = deque(maxlen=512)
+
+    def match_plain(self, msg):
+        # A plain line can satisfy only one matching request in its own channel.
+        if msg.id in self.consumed:
+            return
+        for key, lines in self.expected.items():
+            future = self.pending[key]
+            if (msg.channel.id == key[0] and msg.id > key[1]
+                    and not future.done() and msg.content in lines):
+                self.consumed.append(msg.id)
+                future.set_result(msg.content)
+                return
 
     def observe(self, msg):
         if getattr(msg.author, "id", None) != self.peer or msg.webhook_id is not None:
             return
         ref = getattr(msg, "reference", None)
+        if not ref and self.expected:
+            self.match_plain(msg)
+            return
         if ref:
             key = (msg.channel.id, ref.message_id)
             waiting = self.pending.get(key)
@@ -100,17 +127,17 @@ class Dialogue:
 
     async def wait(self, msg, future):
         try:
-            return await asyncio.wait_for(future, WAIT)
+            return await asyncio.wait_for(asyncio.shield(future), WAIT)
         except asyncio.TimeoutError:
             # Check for a missed gateway event before giving a solo reply.
             try:
-                async for reply in msg.channel.history(limit=25, after=msg, oldest_first=False):
-                    if (reply.author.id == self.peer and reply.webhook_id is None
-                            and reply.reference and reply.reference.message_id == msg.id):
-                        return reply.content
+                async for reply in msg.channel.history(limit=25, after=msg, oldest_first=True):
+                    self.observe(reply)
+                    if future.done():
+                        break
             except (discord.HTTPException, aiohttp.ClientError, asyncio.TimeoutError):
                 pass
-        return None
+        return future.result() if future.done() else None
 
     async def handle(self, msg, *, pick_busy=None, play=None):
         if msg.webhook_id is not None or msg.guild is None:
@@ -129,12 +156,20 @@ class Dialogue:
         leads = self.own_id == (FLAT if kind == "rere" else RERE)
         future = asyncio.get_running_loop().create_future()
         self.pending[key] = future
+        if kind != "music" and (not leads or kind in MISSING_PEER):
+            self.expected[key] = BUSY_LINES if kind == "busy" else (second if leads else first,)
         if key in self.early:
             future.set_result(self.early.pop(key))
+        async def send(text):
+            if kind == "music":
+                await msg.reply(text, mention_author=False)
+            else:
+                await msg.channel.send(text)
+
         try:
             if leads:
                 line = pick_busy() if kind == "busy" else first
-                await msg.reply(line, mention_author=False)
+                await send(line)
                 if kind in MISSING_PEER and await self.wait(msg, future) is None:
                     await msg.channel.send(MISSING_PEER[kind])
             else:
@@ -143,9 +178,10 @@ class Dialogue:
                     return True
                 if kind == "sorry" and answer == first and random.random() >= 0.30:
                     return True
-                await msg.reply(SOLO[kind] if answer is None else second, mention_author=False)
+                await send(SOLO[kind] if answer is None else second)
                 if kind == "music":
                     await play(msg, "play")
         finally:
+            self.expected.pop(key, None)
             self.pending.pop(key, None)
         return True

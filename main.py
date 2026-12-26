@@ -8120,7 +8120,7 @@ async def skill_check(interaction: discord.Interaction, character: str, skill: s
                 emote_suffix = f" {emote}"
         except Exception as exc:
             print(f"Character emote lookup failed ({type(exc).__name__}).")
-        await send_response(interaction, f"**{character_name} — {skill} ({skill_value}){mode_label}**\n> {roll_display}{applied}***{result}*** {ending}{emote_suffix}")
+        await send_response(interaction, f"**{character_name} — {skill} ({skill_value}){mode_label}**{emote_suffix}\n> {roll_display}{applied}***{result}*** {ending}")
     except SheetError as exc:
         await send_response(interaction, str(exc))
     except Exception as exc:
@@ -8322,16 +8322,7 @@ RERE_CHAT_REPLIES = {
         "가장 센 무기로 한 번에 얼마나 때릴 수 있을까요? `/모의전투` 레이드에서 연습용 허수아비를 골라 봐요!",
         "오늘의 운세가 어떤지 한번 볼까요? `레레야 운세 봐줘`라고 불러 주세요!",
     ),
-    "뭐해": (
-        "여러분을 관찰하고 있었어요!",
-        "주사위에 있는 점을 세고 있었어요! 어라, 어디까지 셌더라…?",
-        "해물크림파스타 만드는 법을 공부하고 있었어요!",
-        duo_chat.LAUGH,
-        "오늘은 누가 레레를 제일 먼저 부르나 기다리고 있었어요!",
-        "방금 주사위를 굴렸는데요… 책상 밑으로 들어갔어요!",
-        "간식 고르고 있었어요! 레레 대신 드셔 주실래요?",
-        "플랫 흉내를 내고 있었어요! …보시다시피 근무 중입니다.",
-    ),
+    "뭐해": duo_chat.BUSY_LINES,
 }
 
 

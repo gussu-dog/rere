@@ -162,11 +162,13 @@ class RereChatTests(unittest.IsolatedAsyncioTestCase):
                 msg.id += 1
                 await m.on_chat_rere_request(msg)
                 line = m.duo_chat.SOLO[kind] if kind == "rere" else m.duo_chat.DIALOGUES[kind][0]
-                msg.reply.assert_awaited_once_with(line, mention_author=False)
-                if kind in ("music", "flat"):
+                if kind == "music":
+                    msg.reply.assert_awaited_once_with(line, mention_author=False)
                     channel.send.assert_awaited_once_with(m.duo_chat.MISSING_PEER[kind])
                 else:
-                    channel.send.assert_not_awaited()
+                    msg.reply.assert_not_awaited()
+                    expected = [line] + ([m.duo_chat.MISSING_PEER[kind]] if kind == "flat" else [])
+                    self.assertEqual([c.args[0] for c in channel.send.await_args_list], expected)
                 msg.reply.reset_mock()
                 channel.send.reset_mock()
 
@@ -209,7 +211,8 @@ class RereChatTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(m.random, "choice", side_effect=lambda lines: lines[-1]) as choose:
             await m.on_chat_rere_request(msg)
             choose.assert_called_once_with(m.RERE_CHAT_REPLIES["뭐해"])
-            msg.reply.assert_awaited_once_with(m.RERE_CHAT_REPLIES["뭐해"][-1], mention_author=False)
+            msg.reply.assert_not_awaited()
+            send.assert_awaited_once_with(m.RERE_CHAT_REPLIES["뭐해"][-1])
         send.reset_mock()
         msg.content = "레레야 안녕, 잘자 중에 골라줘"
         with patch.object(m, "send_chat_response", new_callable=AsyncMock) as reply:

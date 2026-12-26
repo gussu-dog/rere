@@ -10,6 +10,28 @@ import duo_chat as duo
 
 
 class DuoTests(unittest.IsolatedAsyncioTestCase):
+    async def test_plain_chat_matches_only_once_in_same_channel(self):
+        flat = duo.Dialogue(duo.FLAT)
+        channel = NS(id=11, send=AsyncMock())
+        def request(mid):
+            return NS(id=mid, guild=NS(), channel=channel, author=NS(bot=False),
+                      webhook_id=None, content="레레야 뭐해?")
+        def observe(mid, text, cid=11):
+            flat.observe(NS(id=mid, channel=NS(id=cid), author=NS(id=duo.RERE),
+                            webhook_id=None, reference=None, content=text))
+        tasks = [asyncio.create_task(flat.handle(request(mid))) for mid in (10, 11)]
+        await asyncio.sleep(0)
+        observe(9, duo.LAUGH)
+        observe(12, duo.LAUGH, cid=12)
+        observe(13, "다른 대화")
+        self.assertFalse(any(f.done() for f in flat.pending.values()))
+        observe(14, duo.LAUGH)
+        observe(14, duo.LAUGH)
+        self.assertEqual(sum(f.done() for f in flat.pending.values()), 1)
+        observe(15, duo.BUSY_LINES[0])
+        await asyncio.gather(*tasks)
+        channel.send.assert_awaited_once_with(duo.DIALOGUES["busy"][1])
+
     async def test_rere_name_reaction(self):
         msg = NS(content="이거 레레한테 시켜볼까?", author=NS(bot=False), guild=NS(),
                  webhook_id=None, type=discord.MessageType.reply, add_reaction=AsyncMock())
@@ -52,12 +74,20 @@ class DuoTests(unittest.IsolatedAsyncioTestCase):
             lines = []
 
             def message(own, peer):
+                async def send(text):
+                    self.assertNotEqual(kind, "music")
+                    await asyncio.sleep(0)
+                    lines.append(text)
+                    peer.observe(NS(id=100+mid, author=NS(id=own.own_id), webhook_id=None,
+                                    content=text, channel=channel, reference=None))
+
                 async def reply(text, *, mention_author):
+                    self.assertEqual(kind, "music")
                     self.assertFalse(mention_author)
                     lines.append(text)
                     peer.observe(NS(author=NS(id=own.own_id), webhook_id=None, content=text,
                                     channel=channel, reference=NS(message_id=mid)))
-                return NS(author=NS(bot=False), id=mid, guild=guild, channel=channel,
+                return NS(author=NS(bot=False), id=mid, guild=guild, channel=NS(id=channel.id, send=send),
                           content=content, webhook_id=None, reply=reply)
 
             busy = duo.LAUGH if kind else "여러분을 관찰하고 있었어요!"

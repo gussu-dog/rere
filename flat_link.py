@@ -14,7 +14,7 @@ FORTUNE = "🔮"
 CHOICE = "🐈"
 RETRY_PROMPT = "같은 선택지로 다시 고를 수 있어요."
 CHOICE_LINE = "레레 선배 대신 제가 말씀드리겠습니다. 선택지 전부 아닌 것 같다는 느낌이군요. 다시 고르시려면 ‘다시하기’를 눌러주십시오."
-WAIT_SECONDS = 4.0
+WAIT_SECONDS = 2.0
 _ERRORS = (discord.HTTPException, aiohttp.ClientError, asyncio.TimeoutError)
 log = logging.getLogger(__name__)
 

@@ -27,6 +27,7 @@ import kitchen_raid as kitchen
 import forum_search
 import image_gallery
 import flat_link
+import duo_chat
 
 import aiohttp
 import discord
@@ -8222,7 +8223,7 @@ RERE_CHAT_REPLIES = {
         "여러분을 관찰하고 있었어요!",
         "주사위에 있는 점을 세고 있었어요! 어라, 어디까지 셌더라…?",
         "해물크림파스타 만드는 법을 공부하고 있었어요!",
-        "플랫한테 웃는 법을 가르쳐 주고 있었어요! 아직 멀었어요!",
+        duo_chat.LAUGH,
         "오늘은 누가 레레를 제일 먼저 부르나 기다리고 있었어요!",
         "방금 주사위를 굴렸는데요… 책상 밑으로 들어갔어요!",
         "간식 고르고 있었어요! 레레 대신 드셔 주실래요?",
@@ -8231,8 +8232,11 @@ RERE_CHAT_REPLIES = {
 }
 
 
+rere_duo = duo_chat.Dialogue(duo_chat.RERE)
+
+
 async def on_chat_rere_request(message: discord.Message) -> None:
-    if message.author.bot or message.webhook_id is not None or message.guild is None:
+    if await rere_duo.handle(message, pick_busy=lambda: random.choice(RERE_CHAT_REPLIES["뭐해"])):
         return
     content = message.content.strip()
     prefix = re.match(r"^레레야(?=$|[\s,，.!?！？~…])", content, re.IGNORECASE)
@@ -8246,9 +8250,6 @@ async def on_chat_rere_request(message: discord.Message) -> None:
         await message.channel.send(random.choice(RERE_CHAT_REPLIES[greeting]))
         return
     if not greeting:
-        if request_text.count("!") + request_text.count("！") >= 3:
-            await message.channel.send("앗, 죄송해요!!")
-            return
         await message.channel.send(
             random.choice(
                 (

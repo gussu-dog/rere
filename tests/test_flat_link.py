@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -5,6 +6,50 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import discord
 import flat_link as link
 import main as m
+import duo_chat as duo
+
+
+class DuoTests(unittest.IsolatedAsyncioTestCase):
+    async def test_flat_can_stay_quiet(self):
+        flat = duo.Dialogue(duo.FLAT)
+        msg = NS(id=1, channel=NS(id=11), author=NS(bot=False), content="레레야!!!",
+                 guild=NS(id=1), webhook_id=None, reply=AsyncMock())
+        flat.observe(NS(author=NS(id=duo.RERE), channel=msg.channel, reference=NS(message_id=1),
+                        webhook_id=None, content=duo.DIALOGUES["sorry"][0]))
+        with patch.object(duo.random, "random", return_value=0.30):
+            await flat.handle(msg)
+        msg.reply.assert_not_awaited()
+
+    async def test_online_pair(self):
+        self.enterContext(patch.object(duo.random, "random", return_value=0.29))
+        rere, flat = duo.Dialogue(duo.RERE), duo.Dialogue(duo.FLAT)
+        channel = NS(id=11, send=AsyncMock())
+        guild = NS(id=1)
+        play = AsyncMock()
+        for mid, (content, kind) in enumerate((
+            ("레레야!!!", "sorry"), ("플랫아 레레는 뭐해?", "rere"),
+            ("레레야 플랫은 뭐해?", "flat"), ("레레야 플랫아", "both"),
+            ("레레야 브금 틀어 줘", "music"), ("레레야 뭐해?", "busy"),
+            ("레레야 뭐해?", None),
+        )):
+            lines = []
+
+            def message(own, peer):
+                async def reply(text, *, mention_author):
+                    self.assertFalse(mention_author)
+                    lines.append(text)
+                    peer.observe(NS(author=NS(id=own.own_id), webhook_id=None, content=text,
+                                    channel=channel, reference=NS(message_id=mid)))
+                return NS(author=NS(bot=False), id=mid, guild=guild, channel=channel,
+                          content=content, webhook_id=None, reply=reply)
+
+            busy = duo.LAUGH if kind else "여러분을 관찰하고 있었어요!"
+            await asyncio.gather(rere.handle(message(rere, flat), pick_busy=lambda: busy),
+                                 flat.handle(message(flat, rere), play=play))
+            self.assertEqual(lines, list(duo.DIALOGUES[kind]) if kind else [busy])
+            channel.send.assert_not_awaited()
+            self.assertFalse(rere.pending or flat.pending)
+        play.assert_awaited_once()
 
 
 class FlatLinkTests(unittest.IsolatedAsyncioTestCase):

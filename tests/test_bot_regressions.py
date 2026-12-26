@@ -12,14 +12,34 @@ import mafia_game as mafia
 
 
 class RereChatTests(unittest.IsolatedAsyncioTestCase):
+    async def test_flat_conversation(self):
+        channel = MagicMock(id=100, send=AsyncMock())
+        channel.history.return_value.__aiter__.return_value = []
+        msg = NS(id=500, author=NS(bot=False), webhook_id=None, guild=NS(), channel=channel, reply=AsyncMock())
+        with patch.object(m.duo_chat, "WAIT", 0.001):
+            for phrase, kind in (("레레야 플랫은 뭐해?", "flat"), ("레레야 노래 틀어줘", "music"),
+                                 ("레레야 플랫아", "both"), ("플랫아 레레야!", "both"),
+                                 ("플랫아 레레는 뭐해?", "rere")):
+                msg.content = phrase
+                msg.id += 1
+                await m.on_chat_rere_request(msg)
+                line = m.duo_chat.SOLO[kind] if kind == "rere" else m.duo_chat.DIALOGUES[kind][0]
+                msg.reply.assert_awaited_once_with(line, mention_author=False)
+                if kind in ("music", "flat"):
+                    channel.send.assert_awaited_once_with(m.duo_chat.MISSING_PEER[kind])
+                else:
+                    channel.send.assert_not_awaited()
+                msg.reply.reset_mock()
+                channel.send.reset_mock()
+
     async def test_shouted_name(self):
         send = AsyncMock()
-        msg = NS(author=NS(bot=False), webhook_id=None, guild=NS(), channel=NS(send=send))
+        msg = NS(id=600, author=NS(bot=False), webhook_id=None, guild=NS(), channel=NS(id=100, send=send), reply=send)
         for suffix, apologizes in (("!!", False), ("!!!", True), ("!！！", True), ("!!!!!!!!!", True), ("!!! 사랑해", False)):
+            msg.id += 1
             msg.content = "레레야" + suffix
             await m.on_chat_rere_request(msg)
-            send.assert_awaited_once()
-            self.assertEqual(send.await_args.args[0] == "앗, 죄송해요!!", apologizes)
+            self.assertEqual(send.await_args.args[0] == "앗, 죄송해요!! T^T", apologizes)
             send.reset_mock()
 
     async def test_play_suggestions(self):
@@ -44,11 +64,14 @@ class RereChatTests(unittest.IsolatedAsyncioTestCase):
             await m.on_chat_rere_request(msg)
             send.assert_awaited_once_with(m.RERE_CHAT_REPLIES[phrase.replace(" ", "")][0])
             send.reset_mock()
+        msg.id = 700
+        msg.channel.id = 100
+        msg.reply = AsyncMock()
         msg.content = "레레야 뭐 해?"
         with patch.object(m.random, "choice", side_effect=lambda lines: lines[-1]) as choose:
             await m.on_chat_rere_request(msg)
             choose.assert_called_once_with(m.RERE_CHAT_REPLIES["뭐해"])
-            send.assert_awaited_once_with(m.RERE_CHAT_REPLIES["뭐해"][-1])
+            msg.reply.assert_awaited_once_with(m.RERE_CHAT_REPLIES["뭐해"][-1], mention_author=False)
         send.reset_mock()
         msg.content = "레레야 안녕, 잘자 중에 골라줘"
         with patch.object(m, "send_chat_response", new_callable=AsyncMock) as reply:

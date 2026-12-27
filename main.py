@@ -8374,7 +8374,7 @@ async def on_chat_rere_request(message: discord.Message) -> None:
     if await rere_duo.handle(message, pick_busy=lambda: random.choice(RERE_CHAT_REPLIES["뭐해"])):
         return
     content = message.content.strip()
-    prefix = re.match(r"^레레야(?=$|[\s,，.!?！？~…])", content, re.IGNORECASE)
+    prefix = duo_chat.RERE_CALL.match(content)
     if prefix is None:
         await duo_chat.react_to_name(message, duo_chat.RERE)
         await react_to_character(message)

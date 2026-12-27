@@ -13,7 +13,8 @@ MENTION_REACTIONS = {
     RERE: ("레레", 0.20, ("👀", "😊", "👋", "✨"), (60, 20, 10, 10)),
     FLAT: ("플랫", 0.05, ("👀", "👍", "🫡"), (70, 20, 10)),
 }
-DIRECT_CALL = re.compile(r"^(?:/|(?:레레야|플랫아|플랫)(?=$|[\s,，.!?！？~…:])|<@!?(?:%d|%d)>)" % (RERE, FLAT))
+RERE_CALL = re.compile(r"^레레야?(?=$|[\s,，.!?！？~…])")
+DIRECT_CALL = re.compile(r"^(?:/|(?:레레야?|플랫아|플랫)(?=$|[\s,，.!?！？~…:])|<@!?(?:%d|%d)>)" % (RERE, FLAT))
 
 
 async def react_to_name(msg, own_id):
@@ -67,11 +68,11 @@ SOLO = {
 
 def identify(text):
     text = text.strip()
-    if re.fullmatch(r"(?:레레야[\s,，.!?！？~…]+플랫아|플랫아[\s,，.!?！？~…]+레레야)[.!?！？~…]*", text):
+    if re.fullmatch(r"(?:레레야?[\s,，.!?！？~…]+플랫아|플랫아[\s,，.!?！？~…]+레레야?)[.!?！？~…]*", text):
         return "both"
     if re.fullmatch(r"(?:플랫아|플랫)[\s,，.!?！？~…]+레레(?:는)?\s*뭐\s*(?:해|하고\s*있어)[.!?！？~…]*", text):
         return "rere"
-    prefix = re.match(r"^레레야(?=$|[\s,，.!?！？~…])", text)
+    prefix = RERE_CALL.match(text)
     if not prefix:
         return None
     tail = text[prefix.end():]

@@ -92,6 +92,29 @@ class InsanityTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RereChatTests(unittest.IsolatedAsyncioTestCase):
+    async def test_short_call(self):
+        send = AsyncMock()
+        msg = NS(author=NS(bot=False), webhook_id=None, guild=NS(), channel=NS(send=send))
+        for name in ("레레", "레레야"):
+            msg.content = name
+            await m.on_chat_rere_request(msg)
+            send.assert_awaited_once()
+            send.reset_mock()
+            msg.content = name + "! 사랑해"
+            await m.on_chat_rere_request(msg)
+            send.assert_awaited_once_with(m.RERE_CHAT_REPLIES["사랑해"][0])
+            send.reset_mock()
+            for request in (" 운세 봐줘", " 응원해줘", " 1d100", " 사과, 포도 골라줘"):
+                msg.content = name + request
+                with patch.object(m, "send_chat_response") as respond:
+                    await m.on_chat_rere_request(msg)
+                    respond.assert_awaited_once()
+            for suffix, kind in (("!!!", "sorry"), (" 뭐해?", "busy"), (" 노래 틀어줘", "music"), (" 플랫아", "both")):
+                self.assertEqual(m.duo_chat.identify(name + suffix), kind)
+        for text in ("레레가", "레레한테", "레레야말로", "오늘 레레"):
+            self.assertIsNone(m.duo_chat.RERE_CALL.match(text))
+            self.assertIsNone(m.duo_chat.DIRECT_CALL.match(text))
+
     async def test_extra_reactions_keep_sheet_emojis(self):
         for name, key, extra in (("딜리아", "Delia", ["why_not", "_Other_Delia"]),
                                  ("아덴", "Arden", ["kirakira", "y_somden"]),

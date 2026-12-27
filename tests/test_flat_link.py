@@ -10,6 +10,71 @@ import duo_chat as duo
 
 
 class DuoTests(unittest.IsolatedAsyncioTestCase):
+    async def test_rere_asides_rotate_only_for_real_flat(self):
+        rere = duo.Dialogue(duo.RERE)
+        channel = NS(id=11, send=AsyncMock())
+        msg = NS(id=1, channel=channel, guild=NS(), author=NS(id=duo.FLAT, bot=True),
+                 webhook_id=None, content="………야옹.")
+        with patch.object(duo.random, "random", return_value=0.20):
+            await rere.handle(msg)
+        with patch.object(duo.random, "random", return_value=0.0):
+            await rere.handle(msg)
+            msg.id += 1
+            msg.webhook_id = 123
+            await rere.handle(msg)
+            msg.webhook_id = None
+            msg.author.id = 999
+            await rere.handle(msg)
+            channel.send.assert_not_awaited()
+            msg.author.id = duo.FLAT
+            for prompt, replies in duo.RERE_ASIDES.items():
+                msg.content = prompt
+                channel.send.reset_mock()
+                for _ in range(2 * len(replies)):
+                    msg.id += 1
+                    await rere.handle(msg)
+                    await rere.handle(msg)
+                lines = [c.args[0] for c in channel.send.await_args_list]
+                self.assertCountEqual(lines[:len(replies)], replies)
+                self.assertCountEqual(lines[len(replies):], replies)
+                self.assertTrue(all(a != b for a, b in zip(lines, lines[1:])))
+                self.assertTrue(set(lines).isdisjoint(duo.FLAT_ASIDES))
+
+    async def test_thanks_and_clock_out_asides(self):
+        flat = duo.Dialogue(duo.FLAT)
+        channel = NS(id=11, send=AsyncMock())
+        for mid, (topic, line, reply) in enumerate((
+            ("고마워", duo.THANKS_CALL, "그건 저도 동의합니다."),
+            ("수고했어", duo.CLOCK_OUT_CALL, "선배, 아직 근무 중입니다."),
+        )):
+            self.assertIn(line, m.RERE_CHAT_REPLIES[topic])
+            msg = NS(id=mid, channel=channel, guild=NS(), author=NS(id=duo.RERE, bot=True),
+                     webhook_id=None, content=line)
+            with patch.object(duo.random, "random", return_value=0.1):
+                await flat.handle(msg)
+            channel.send.assert_awaited_once_with(reply)
+            channel.send.reset_mock()
+
+    async def test_flat_occasionally_acknowledges_cute_call(self):
+        flat = duo.Dialogue(duo.FLAT)
+        channel = NS(id=11, send=AsyncMock())
+        msg = NS(id=1, channel=channel, guild=NS(), author=NS(id=duo.RERE, bot=True),
+                 webhook_id=None, content=duo.CUTE_CALL)
+        with patch.object(duo.random, "random", side_effect=[0.20, 0.199]) as roll:
+            await flat.handle(msg)
+            await flat.handle(msg)
+            channel.send.assert_not_awaited()
+            msg.id = 2
+            await flat.handle(msg)
+            await flat.handle(msg)
+            channel.send.assert_awaited_once()
+            self.assertIn(channel.send.await_args.args[0], duo.CUTE_REPLIES)
+            for msg.content in m.RERE_CHAT_REPLIES["귀여워"]:
+                if msg.content != duo.CUTE_CALL:
+                    msg.id += 1
+                    await flat.handle(msg)
+            self.assertEqual(roll.call_count, 2)
+
     async def test_plain_chat_matches_only_once_in_same_channel(self):
         flat = duo.Dialogue(duo.FLAT)
         channel = NS(id=11, send=AsyncMock())

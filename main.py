@@ -8306,12 +8306,70 @@ def parse_chat_choice_request(request_text: str) -> list[str] | None:
 
 
 RERE_CHAT_REPLIES = {
-    "사랑해": ("레레도 사랑해요! 헤헤!",),
-    "바보": ("레레는 똑똑한데요…!",),
-    "배고파": ("레레도요! …아, 레레는 입이 없네요!",),
-    "잘자": ("좋은 꿈 꾸세요! 레레가 지켜보고 있을게요!",),
-    "안녕": ("안녕하세요! 오늘도 만나서 반가워요!",),
-    "고마워": ("에헴! 레레가 제법 쓸모있죠?",),
+    "사랑해": (
+        "레레도 사랑해요! 헤헤!",
+        "앗! 레레가 먼저 말하려고 했는데!",
+        "레레도요! 이만큼… 아니, 이~만큼이요!",
+        "한 번만 더 말해 주시면 안 돼요? 한 번만요!",
+        "앗, 얼굴이 뜨거워요! 레레 지금 빨개졌어요?",
+    ),
+    "귀여워": (
+        "정말요?! 어디가 제일 귀여워요?",
+        "헤헤… 한 번 더 해 주세요!",
+        "알고 있습니다! …어때요? 플랫이랑 똑같죠?",
+        "앗, 지금은 굉장히 진지한 표정이었는데요!",
+        duo_chat.CUTE_CALL,
+    ),
+    "바보": (
+        "레레는 똑똑한데요…!",
+        "바보 아니에요! 구구단도 할 줄 알아요!",
+        "레레가요?! 방금까지는 천재였는데…!",
+        "흥! 레레 삐졌어요! …이제 풀렸어요!",
+        "지능 판정으로 증명할게요! …어라? 주사위가 어디 갔지?",
+    ),
+    "배고파": (
+        "레레도요! …아, 레레는 입이 없네요!",
+        "따끈따끈한 붕어빵 어때요? 레레는 꼬리가 무슨 맛인지 궁금해요!",
+        "오늘은 해물크림파스타 어때요? 이번엔 안 태울 자신 있어요!",
+        "뭐 드실 거예요? 레레한테도 무슨 맛인지 알려 주세요!",
+        "냉장고부터 열어 봐요! 뭐가 들어 있어요?",
+    ),
+    "잘자": (
+        "좋은 꿈 꾸세요! 레레가 지켜보고 있을게요!",
+        "잘 자요! 내일 또 레레 불러 주셔야 해요!",
+        "양 한 마리… 양 두 마리… 어라, 레레가 졸려요…",
+        "꿈에서 레레를 만나면 꼭 아는 척해 주세요!",
+        "네! 레레도 이제 조용히 할게요! …소곤소곤.",
+    ),
+    "안녕": (
+        "안녕하세요! 오늘도 만나서 반가워요!",
+        "와! 오셨어요? 레레가 기다렸어요!",
+        "안녕, 안녕! 두 배로 반가워서 두 번 했어요!",
+        "어서 오세요! 오늘은 뭐 하고 놀까요?",
+        "앗, 눈이 마주쳤어요! 안녕하세요!",
+    ),
+    "고마워": (
+        duo_chat.THANKS_CALL,
+        "헤헤! 레레한테 맡기길 잘하셨죠?",
+        "또 불러 주세요! 레레는 불러 주시면 신나요!",
+        "와! 오늘 레레 일기에 이거 써야겠어요!",
+        "도움이 됐어요?! 다행이다!",
+    ),
+    "보고싶었어": (
+        "레레도 보고 싶었어요! 이리 와요, 꼬옥!",
+        "앗! 그래서 레레가 자꾸 문 쪽을 봤나 봐요!",
+        "그동안 뭐 하고 지내셨어요? 레레한테 다 들려주세요!",
+    ),
+    "졸려": (
+        "레레가 양 세어 드릴까요? 백 마리까지는 자신 있어요!",
+        "잠깐 눈 좀 붙여요! 레레는 여기 있을게요!",
+        "하아암… 앗! 레레한테도 옮았어요!",
+    ),
+    "수고했어": (
+        "에헤헤! 레레 오늘 잘했어요?",
+        duo_chat.CLOCK_OUT_CALL,
+        "오늘은 둘 다 수고했으니까 같이 쉬어요!",
+    ),
     "심심해": (
         "레레랑 가위바위보 해요! 먼저 하나 정하고 `레레야 가위, 바위, 보 골라줘`라고 해 주세요!",
         "홀짝 맞히기 어때요? 홀수인지 짝수인지 먼저 찍고 `레레야 1d6`으로 확인해 봐요!",
@@ -8327,6 +8385,18 @@ RERE_CHAT_REPLIES = {
 
 
 rere_duo = duo_chat.Dialogue(duo_chat.RERE)
+_last_chat_reply: dict[tuple[int, str], str] = {}
+
+
+def pick_chat_reply(channel_id: int, topic: str) -> str:
+    key = (channel_id, topic)
+    options = RERE_CHAT_REPLIES[topic]
+    last = _last_chat_reply.get(key)
+    line = random.choice(tuple(text for text in options if text != last) or options)
+    if len(_last_chat_reply) >= 512 and key not in _last_chat_reply:
+        _last_chat_reply.pop(next(iter(_last_chat_reply)))
+    _last_chat_reply[key] = line
+    return line
 
 
 def standalone_name(text: str, name: str) -> bool:
@@ -8371,7 +8441,7 @@ async def react_to_character(message: discord.Message) -> None:
 
 
 async def on_chat_rere_request(message: discord.Message) -> None:
-    if await rere_duo.handle(message, pick_busy=lambda: random.choice(RERE_CHAT_REPLIES["뭐해"])):
+    if await rere_duo.handle(message, pick_busy=lambda: pick_chat_reply(message.channel.id, "뭐해")):
         return
     content = message.content.strip()
     prefix = duo_chat.RERE_CALL.match(content)
@@ -8383,8 +8453,10 @@ async def on_chat_rere_request(message: discord.Message) -> None:
     greeting = "".join(request_text.strip(" \t\r\n,，.!?！？~…").split())
     if re.fullmatch(r"(?:나랑|나는|나|너무|진짜|정말|완전|좀|같이)*(?:심심해|심심하다|놀자|놀아줘)", greeting):
         greeting = "심심해"
+    elif re.fullmatch(r"(?:너무|진짜|정말|완전|엄청|넘)*(?:귀여워|귀엽다|귀엽네|귀여워요)", greeting):
+        greeting = "귀여워"
     if greeting in RERE_CHAT_REPLIES:
-        await message.channel.send(random.choice(RERE_CHAT_REPLIES[greeting]))
+        await message.channel.send(pick_chat_reply(message.channel.id, greeting))
         return
     if not greeting:
         await message.channel.send(

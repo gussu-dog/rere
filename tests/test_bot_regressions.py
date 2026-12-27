@@ -92,9 +92,25 @@ class InsanityTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RereChatTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch.object(m, "_last_chat_reply", {}))
+
+    async def test_cute_variants_and_no_repeat(self):
+        msg = NS(author=NS(bot=False), webhook_id=None, guild=NS(), channel=NS(id=11, send=AsyncMock()))
+        for phrase in ("레레 귀여워", "레레야 너무 귀여워!", "레레 진짜 귀엽다", "레레야 완전 귀엽네"):
+            msg.content = phrase
+            await m.on_chat_rere_request(msg)
+        lines = [call.args[0] for call in msg.channel.send.await_args_list]
+        self.assertEqual(len(lines), 4)
+        self.assertTrue(all(line in m.RERE_CHAT_REPLIES["귀여워"] for line in lines))
+        self.assertTrue(all(a != b for a, b in zip(lines, lines[1:])))
+        msg.content = "레레야 안 귀여워"
+        await m.on_chat_rere_request(msg)
+        self.assertEqual(msg.channel.send.await_count, 4)
+
     async def test_short_call(self):
         send = AsyncMock()
-        msg = NS(author=NS(bot=False), webhook_id=None, guild=NS(), channel=NS(send=send))
+        msg = NS(author=NS(bot=False), webhook_id=None, guild=NS(), channel=NS(id=11, send=send))
         for name in ("레레", "레레야"):
             msg.content = name
             await m.on_chat_rere_request(msg)
@@ -102,7 +118,8 @@ class RereChatTests(unittest.IsolatedAsyncioTestCase):
             send.reset_mock()
             msg.content = name + "! 사랑해"
             await m.on_chat_rere_request(msg)
-            send.assert_awaited_once_with(m.RERE_CHAT_REPLIES["사랑해"][0])
+            send.assert_awaited_once()
+            self.assertIn(send.await_args.args[0], m.RERE_CHAT_REPLIES["사랑해"])
             send.reset_mock()
             for request in (" 운세 봐줘", " 응원해줘", " 1d100", " 사과, 포도 골라줘"):
                 msg.content = name + request
@@ -207,13 +224,18 @@ class RereChatTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_play_suggestions(self):
         send = AsyncMock()
-        msg = NS(author=NS(bot=False), webhook_id=None, guild=NS(), channel=NS(send=send))
+        msg = NS(author=NS(bot=False), webhook_id=None, guild=NS(), channel=NS(id=11, send=send))
+        previous = None
         for phrase in ("심심해", "나 심심해", "나 진짜 너무 심심하다", "놀자", "나랑 놀아 줘", "같이 놀자"):
             msg.content = f"레레야 {phrase}!"
             with patch.object(m.random, "choice", side_effect=lambda lines: lines[-1]) as choose:
                 await m.on_chat_rere_request(msg)
-                choose.assert_called_once_with(m.RERE_CHAT_REPLIES["심심해"])
-                send.assert_awaited_once_with(m.RERE_CHAT_REPLIES["심심해"][-1])
+                choose.assert_called_once()
+                send.assert_awaited_once()
+                line = send.await_args.args[0]
+                self.assertIn(line, m.RERE_CHAT_REPLIES["심심해"])
+                self.assertNotEqual(line, previous)
+                previous = line
             send.reset_mock()
         msg.content = "레레야 안 심심해"
         await m.on_chat_rere_request(msg)
@@ -221,11 +243,12 @@ class RereChatTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_short_replies(self):
         send = AsyncMock()
-        msg = NS(author=NS(bot=False), webhook_id=None, guild=NS(), channel=NS(send=send))
-        for phrase in ("사랑해", "바보", "배고파", "잘 자", "안녕", "고마워"):
+        msg = NS(author=NS(bot=False), webhook_id=None, guild=NS(), channel=NS(id=11, send=send))
+        for phrase in ("사랑해", "바보", "배고파", "잘 자", "안녕", "고마워", "보고 싶었어", "졸려", "수고했어"):
             msg.content = f"레레야, {phrase}!"
             await m.on_chat_rere_request(msg)
-            send.assert_awaited_once_with(m.RERE_CHAT_REPLIES[phrase.replace(" ", "")][0])
+            send.assert_awaited_once()
+            self.assertIn(send.await_args.args[0], m.RERE_CHAT_REPLIES[phrase.replace(" ", "")])
             send.reset_mock()
         msg.id = 700
         msg.channel.id = 100

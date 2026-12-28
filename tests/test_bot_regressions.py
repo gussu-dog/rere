@@ -173,6 +173,42 @@ class RereChatTests(unittest.IsolatedAsyncioTestCase):
             await m.react_to_character(msg)
         msg.add_reaction.assert_awaited_once_with(emoji)
 
+    async def test_chat_nicknames_with_particles_and_sheet_prefixes(self):
+        keys = {
+            (m.SORTED_TABLE_SPREADSHEET_ID, "비아(심층)"): "C_Via",
+            (m.TRACKING_SPREADSHEET_ID, "비아"): "T_VIA",
+            (m.PRECONFIGURED_SPREADSHEETS[0][0], "딜리아"): "Delia",
+        }
+        emojis = [NS(name=n, is_usable=lambda: True) for n in ("C_J_Via", "T_P_VIA", "why_not")]
+        msg = NS(guild=NS(emojis=emojis), type=m.discord.MessageType.default, add_reaction=AsyncMock())
+        with patch.object(m.registry, "emote_keys", keys), patch.object(m.random, "random", return_value=0):
+            for msg.content, emoji in zip(("펄프뱌가", "추적 뱌", "위초딜랴는"), emojis):
+                await m.react_to_character(msg)
+                msg.add_reaction.assert_awaited_once_with(emoji)
+                msg.add_reaction.reset_mock()
+            msg.content = "뱌뱌 딜랴님"
+            await m.react_to_character(msg)
+            msg.add_reaction.assert_not_awaited()
+
+    async def test_sheet_prefix_filters_each_character_mention(self):
+        keys = {
+            (m.PRECONFIGURED_SPREADSHEETS[0][0], "얀"): "Jan",
+            (m.SORTED_TABLE_SPREADSHEET_ID, "얀"): "C_Jan",
+            (m.TRACKING_SPREADSHEET_ID, "얀"): "T_Jan",
+        }
+        emojis = [NS(name=n, is_usable=lambda: True) for n in ("P_Jan", "C_P_Jan", "T_P_Jan")]
+        msg = NS(guild=NS(emojis=emojis), type=m.discord.MessageType.default, add_reaction=AsyncMock())
+        for msg.content, indices in (("위초얀이", [0]), ("펄프 얀", [1]), ("(추적)얀은", [2]),
+                                     ("[펄프] 얀과 추적얀", [1, 2]), ("얀", [0, 1, 2])):
+            with patch.object(m.registry, "emote_keys", keys), patch.object(m.random, "random", return_value=0) as roll, \
+                    patch.object(m.random, "choice", side_effect=lambda items: items[0]) as pick:
+                await m.react_to_character(msg)
+                roll.assert_called_once()
+                self.assertEqual(pick.call_args_list[0].args[0], [[emojis[i]] for i in indices], msg.content)
+        self.assertTrue(m.standalone_name("오늘 펄프 해", "해", "펄프"))
+        self.assertFalse(m.standalone_name("추적 비아가", "비아", "펄프"))
+        self.assertFalse(m.standalone_name("가펄프얀", "얀", "펄프"))
+
     def test_standalone_character_names(self):
         for text in ("얀", "얀!", "오늘 얀 진짜", "얀, 로라", "‘얀’", "얀이랑 얀"):
             self.assertTrue(m.standalone_name(text, "얀"), text)

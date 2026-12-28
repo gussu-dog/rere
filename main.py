@@ -105,7 +105,12 @@ EMOTE_FALLBACKS = {
         "플레쳐": "Fletcher", "올리브": "Olive", "아이린": "Irene",
     },
 }
-EMOTE_ALIASES = {"유즈모/서하람": ("유즈모", "서하람"), "비아(심층)": ("비아",)}
+EMOTE_ALIASES = {
+    "유즈모/서하람": ("유즈모", "서하람"),
+    "비아": ("뱌",),
+    "비아(심층)": ("비아", "뱌"),
+    "딜리아": ("딜랴",),
+}
 CHAT_EMOTE_OVERRIDES = {
     (SORTED_TABLE_SPREADSHEET_ID, "가마기"): (("라반", "까마귀", "까마기"), ("waguwagu", "_Ravan_GiveMeIt")),
 }
@@ -8418,17 +8423,26 @@ _AFTER_CONSONANT = _NAME_PARTICLES | {"이", "은", "을", "과", "이랑", "이
 _AFTER_VOWEL = _NAME_PARTICLES | {"가", "는", "를", "와", "랑"}
 
 
-def standalone_name(text: str, name: str) -> bool:
+_SHEET_LABEL = "|".join(map(re.escape, dict.fromkeys(COMBAT_SHEET_NAME_LABELS.values())))
+_NAME_PREFIX = re.compile(rf"(?<!\w)(?:{_SHEET_LABEL}|\((?:{_SHEET_LABEL})\)|\[(?:{_SHEET_LABEL})\])[ \t]*\Z")
+
+
+def standalone_name(text: str, name: str, sheet_label: str | None = None) -> bool:
     def boundary(char: str) -> bool:
         return not char or char.isspace() or (char != "_" and unicodedata.category(char).startswith("P"))
 
     start = text.find(name)
     while start >= 0 and name:
         end = start + len(name)
-        if boundary(text[max(0, start - 1):start]):
+        prefix = _NAME_PREFIX.search(text, 0, start)
+        if prefix:
+            matches = prefix.group().strip(" \t()[]") == sheet_label
+        else:
+            matches = boundary(text[max(0, start - 1):start])
+        if matches:
             if boundary(text[end:end + 1]):
                 # '해' also ends ordinary phrases like '하긴 해' or '뭐 해?'.
-                if name != "해":
+                if name != "해" or prefix:
                     return True
                 before = text[:start].rstrip(" \t")
                 if not before or before[-1] in "\r\n,，、/·([【「『‘“\"'":
@@ -8454,7 +8468,10 @@ async def react_to_character(message: discord.Message) -> None:
         tab = ref[1].strip()
         aliases, custom = CHAT_EMOTE_OVERRIDES.get(ref, (EMOTE_ALIASES.get(tab, ()), ()))
         extra = CHAT_EXTRA_EMOTES.get(tab, ())
-        if (key or custom or extra) and any(standalone_name(message.content, name) for name in (tab, *aliases)):
+        sheet_label = COMBAT_SHEET_NAME_LABELS.get(ref[0])
+        if (key or custom or extra) and any(
+            standalone_name(message.content, name, sheet_label) for name in (tab, *aliases)
+        ):
             standard = tuple(registry.emote_name(key, outcome) for outcome in "PNJ") if key else ()
             matches.append((custom or standard) + extra)
     if not matches or random.random() >= 0.10:

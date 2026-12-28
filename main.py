@@ -93,7 +93,7 @@ EMOTE_FALLBACKS = {
         "해": "C_Sun", "볼레로": "C_Bolero",
         "얀": "C_Jan", "플레쳐": "C_Fletcher", "딜리아": "C_Delia",
         "유즈모/서하람": "C_Usemo", "케일리": "C_Kaylee", "보랙스": "C_Borax",
-        "비아(심층)": "C_Via", "아이린": "C_Irene", "카렌": "C_Karen",
+        "비아": "C_Via", "비아(심층)": "C_Via", "아이린": "C_Irene", "카렌": "C_Karen",
         "피에르": "C_Pierre", "아덴": "C_Arden", "로라": "C_Laura",
     },
     TRACKING_SPREADSHEET_ID: {
@@ -586,6 +586,9 @@ class SheetRegistry:
         if sheet is None:
             return None
         tab = next((name for name in sheet.tabs if name.casefold() == requested_tab.strip().casefold()), None)
+        if (tab is None and sheet.spreadsheet_id == SORTED_TABLE_SPREADSHEET_ID
+                and requested_tab.strip() == "비아(심층)" and "비아" in sheet.tabs):
+            tab = "비아"
         if tab is None:
             return None
         return sheet.spreadsheet_id, tab
@@ -740,6 +743,13 @@ class SheetRegistry:
             for items in data.values()
         ):
             raise SheetError("캐릭터 목록의 형식을 확인해 주세요. 기존 등록 정보는 그대로 두었어요.")
+        pulp = next((s for s in self._configured_sheets or [] if s.spreadsheet_id == SORTED_TABLE_SPREADSHEET_ID), None)
+        if pulp and "비아" in pulp.tabs and "비아(심층)" not in pulp.tabs:
+            old = f"{pulp.spreadsheet_id}|비아(심층)"
+            new = f"{pulp.spreadsheet_id}|비아"
+            for user, items in data.items():
+                if old in items:
+                    data[user] = list(dict.fromkeys(new if item == old else item for item in items))
         return data
 
     async def _write_character_selections(self, selections: dict[str, list[str]]) -> None:
@@ -8399,6 +8409,15 @@ def pick_chat_reply(channel_id: int, topic: str) -> str:
     return line
 
 
+_PARTICLE_SUFFIX = re.compile(r"[가-힣]{1,3}")
+_NAME_PARTICLES = {
+    "의", "도", "만", "에게", "에게서", "한테", "한테서", "하고", "까지", "부터", "처럼", "보다", "밖에",
+    "에게도", "한테도", "에게만", "한테만",
+}
+_AFTER_CONSONANT = _NAME_PARTICLES | {"이", "은", "을", "과", "이랑", "이가", "이는", "이를", "이도", "이한테", "이의"}
+_AFTER_VOWEL = _NAME_PARTICLES | {"가", "는", "를", "와", "랑"}
+
+
 def standalone_name(text: str, name: str) -> bool:
     def boundary(char: str) -> bool:
         return not char or char.isspace() or (char != "_" and unicodedata.category(char).startswith("P"))
@@ -8406,8 +8425,21 @@ def standalone_name(text: str, name: str) -> bool:
     start = text.find(name)
     while start >= 0 and name:
         end = start + len(name)
-        if boundary(text[max(0, start - 1):start]) and boundary(text[end:end + 1]):
-            return True
+        if boundary(text[max(0, start - 1):start]):
+            if boundary(text[end:end + 1]):
+                # '해' also ends ordinary phrases like '하긴 해' or '뭐 해?'.
+                if name != "해":
+                    return True
+                before = text[:start].rstrip(" \t")
+                if not before or before[-1] in "\r\n,，、/·([【「『‘“\"'":
+                    return True
+            else:
+                suffix = _PARTICLE_SUFFIX.match(text, end)
+                if suffix and boundary(text[suffix.end():suffix.end() + 1]):
+                    particle = suffix.group()
+                    allowed = _AFTER_CONSONANT if topic_particle(name) == "은" else _AFTER_VOWEL
+                    if particle in allowed and not (name == "해" and particle in {"도", "보다"}):
+                        return True
         start = text.find(name, start + 1)
     return False
 

@@ -158,8 +158,12 @@ class RereChatTests(unittest.IsolatedAsyncioTestCase):
                 msg.add_reaction.reset_mock()
             msg.content = "까마귀가 라반이야"
             await m.react_to_character(msg)
+            msg.add_reaction.assert_awaited_once()
+            msg.add_reaction.reset_mock()
+            msg.content = "까마귀과 라반장"
+            await m.react_to_character(msg)
             msg.add_reaction.assert_not_awaited()
-            self.assertEqual(roll.call_count, 5)
+            self.assertEqual(roll.call_count, 6)
 
     async def test_chat_only_emoji_and_alias(self):
         emoji = NS(name="C_J_Via", is_usable=lambda: True)
@@ -172,9 +176,20 @@ class RereChatTests(unittest.IsolatedAsyncioTestCase):
     def test_standalone_character_names(self):
         for text in ("얀", "얀!", "오늘 얀 진짜", "얀, 로라", "‘얀’", "얀이랑 얀"):
             self.assertTrue(m.standalone_name(text, "얀"), text)
-        for text in ("얀이", "하얀색", "얀한테", "얀_로라", "얀ㅋㅋㅋ"):
+        for text in ("얀이", "오늘 얀은", "얀한테", "얀이랑", "얀을!", "얀이는", "얀에게서"):
+            self.assertTrue(m.standalone_name(text, "얀"), text)
+        for text in ("얀가", "하얀색", "얀이름", "얀_로라", "얀ㅋㅋㅋ", "얀이ㅋㅋ"):
             self.assertFalse(m.standalone_name(text, "얀"), text)
+        self.assertTrue(m.standalone_name("딜리아가 왔다", "딜리아"))
+        self.assertFalse(m.standalone_name("딜리아이", "딜리아"))
         self.assertFalse(m.standalone_name("딜리아ㅋㅋㅋ", "딜리아"))
+
+    def test_sun_name_avoids_common_verb_endings(self):
+        for text in ("어렵긴 해", "하긴 해", "그렇긴 해.", "너 뭐 해?", "내일 해야 해!", "이건 내가 해", "해도 돼?", "해요", "해가며"):
+            self.assertFalse(m.standalone_name(text, "해"), text)
+        for text in ("해", "해!", "해 뭐 해?", "얀, 해", "로라 / 해", "‘해’", "하긴 해.\n해!", "오늘 해가", "얀이 해한테", "해는?"):
+            self.assertTrue(m.standalone_name(text, "해"), text)
+        self.assertTrue(m.standalone_name("오늘 얀", "얀"))
 
     async def test_one_roll_for_duplicate_names(self):
         keys = {("pulp", "얀"): "P_Yan", ("other", "얀"): "C_Yan", ("other", "로라"): "Laura"}
@@ -268,6 +283,21 @@ class RereChatTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RegistryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pulp_via_rename(self):
+        r = self.registry
+        sid = m.SORTED_TABLE_SPREADSHEET_ID
+        old, new = f"{sid}|비아(심층)", f"{sid}|비아"
+        r._configured_sheets = [m.RegisteredSpreadsheet(sid, "펄프", ["비아"])]
+        r._catalog_retry_at = float("inf")
+        await r._write_character_selections({"1": [old, "other|비아"], "2": [new, old]})
+        self.assertEqual(await r.get_user_character_selection(1), [new, "other|비아"])
+        self.assertEqual(await r.get_user_character_selection(2), [new])
+        self.assertEqual(await r.resolve_character_reference(old), (sid, "비아"))
+        self.assertEqual(r.character_emote_key(sid, "비아", []), "C_Via")
+        self.assertEqual(r.character_emote_key(sid, "비아", [{"values": [["custom"]]}]), "custom")
+        r._configured_sheets[0].tabs.append("비아(심층)")
+        self.assertEqual(await r.get_user_character_selection(1), [old, "other|비아"])
+
     async def test_sheet_specific_emote_defaults(self):
         r = self.registry
         pulp = m.SORTED_TABLE_SPREADSHEET_ID

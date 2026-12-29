@@ -112,6 +112,9 @@ EMOTE_ALIASES = {
     "비아(심층)": ("비아", "뱌"),
     "딜리아": ("딜랴",),
 }
+RARE_CHAT_ALIASES = {
+    (PRECONFIGURED_SPREADSHEETS[0][0], "딜리아"): ("뽀뽀귀신",),
+}
 CHAT_EMOTE_OVERRIDES = {
     (SORTED_TABLE_SPREADSHEET_ID, "가마기"): (("라반", "까마귀", "까마기"), ("waguwagu", "_Ravan_GiveMeIt")),
 }
@@ -8471,16 +8474,25 @@ async def react_to_character(message: discord.Message) -> None:
         aliases, custom = CHAT_EMOTE_OVERRIDES.get(ref, (EMOTE_ALIASES.get(tab, ()), ()))
         extra = CHAT_EXTRA_EMOTES.get(tab, ())
         sheet_label = COMBAT_SHEET_NAME_LABELS.get(ref[0])
-        if (key or custom or extra) and any(
-            standalone_name(message.content, name, sheet_label) for name in (tab, *aliases)
-        ):
-            standard = tuple(registry.emote_name(key, outcome) for outcome in "PNJ") if key else ()
-            matches.append((custom or standard) + extra)
-    if not matches or random.random() >= 0.10:
+        if not (key or custom or extra):
+            continue
+        if any(standalone_name(message.content, name, sheet_label) for name in (tab, *aliases)):
+            chance = 0.10
+        elif any(standalone_name(message.content, name, sheet_label) for name in RARE_CHAT_ALIASES.get(ref, ())):
+            chance = 0.03
+        else:
+            continue
+        standard = tuple(registry.emote_name(key, outcome) for outcome in "PNJ") if key else ()
+        matches.append((chance, (custom or standard) + extra))
+    if not matches:
+        return
+    roll = random.random()
+    eligible = [names for chance, names in matches if roll < chance]
+    if not eligible:
         return
     available = {emoji.name.casefold(): emoji for emoji in message.guild.emojis if emoji.is_usable()}
     candidates = []
-    for names in matches:
+    for names in eligible:
         options = [available[name.casefold()] for name in names if name.casefold() in available]
         if options:
             candidates.append(options)
@@ -8509,10 +8521,12 @@ async def on_chat_rere_request(message: discord.Message) -> None:
     if greeting in RERE_CHAT_REPLIES:
         await message.channel.send(pick_chat_reply(message.channel.id, greeting))
         return
-    preference = preferences.preference_topic(request_text)
+    preference = preferences.parse_preference(request_text)
     if preference:
+        topic, verb = preference
+        replies = preferences.DISLIKE_REPLIES if verb == "싫어" else preferences.REPLIES
         await message.channel.send(pick_chat_reply(
-            message.channel.id, f"취향/{preference}", preferences.REPLIES[preference]
+            message.channel.id, f"취향/{verb}/{topic}", replies[topic]
         ))
         return
     if not greeting:

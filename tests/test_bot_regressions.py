@@ -104,8 +104,26 @@ class RereChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(line in m.preferences.REPLIES["bug"] for line in lines))
         self.assertTrue(all(a != b for a, b in zip(lines, lines[1:])))
 
+    async def test_dislike_questions(self):
+        self.assertEqual(m.preferences.REPLIES.keys(), m.preferences.DISLIKE_REPLIES.keys())
+        msg = NS(author=NS(bot=False), webhook_id=None, guild=NS(), channel=NS(id=11, send=AsyncMock()))
+        for msg.content, topic in (("레레야 벌레 싫어?", "bug"), ("레레 거짓말을 싫어해요?", "lie"),
+                                   ("레레야 딸기 싫어해?", m.preferences.preference_topic("딸기"))):
+            await m.on_chat_rere_request(msg)
+            msg.channel.send.assert_awaited_once()
+            self.assertIn(msg.channel.send.await_args.args[0], m.preferences.DISLIKE_REPLIES[topic])
+            msg.channel.send.reset_mock()
+
     def test_fixed_preferences(self):
-        topic = m.preferences.preference_topic
+        def topic(question):
+            result = m.preferences.parse_preference(question)
+            opposite = m.preferences.parse_preference(question.replace("좋아", "싫어"))
+            if result is None:
+                self.assertIsNone(opposite)
+                return None
+            self.assertEqual(opposite, (result[0], "싫어"))
+            return result[0]
+
         for question, expected in (
             ("일하는 거 좋아?", "work"), ("야근을 좋아해?", "work"), ("플랫이 좋아?", "flat"),
             ("플랫을 괴롭히는 거 좋아?", "hurt_flat"), ("나 좋아해?", "friend"),
@@ -197,6 +215,24 @@ class RereChatTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(m.registry, "emote_keys", {("pulp", "비아(심층)"): "C_Via"}), patch.object(m.random, "random", return_value=0):
             await m.react_to_character(msg)
         msg.add_reaction.assert_awaited_once_with(emoji)
+
+    async def test_rare_delia_nickname(self):
+        keys = {(m.PRECONFIGURED_SPREADSHEETS[0][0], "딜리아"): "Delia",
+                (m.SORTED_TABLE_SPREADSHEET_ID, "딜리아"): "C_Delia"}
+        emojis = [NS(name=n, is_usable=lambda: True) for n in ("P_Delia", "C_P_Delia")]
+        msg = NS(guild=NS(emojis=emojis), type=m.discord.MessageType.default, add_reaction=AsyncMock())
+        with patch.object(m.registry, "emote_keys", keys), patch.object(m.random, "choice", side_effect=lambda items: items[-1]):
+            for msg.content, value, reacts in (("뽀뽀귀신이", 0.029, True), ("뽀뽀귀신", 0.03, False),
+                                               ("펄프 뽀뽀귀신", 0, False), ("위초딜랴 뽀뽀귀신", 0.09, True),
+                                               ("위초딜리아 뽀뽀귀신", 0.10, False)):
+                with patch.object(m.random, "random", return_value=value) as roll:
+                    await m.react_to_character(msg)
+                    self.assertLessEqual(roll.call_count, 1)
+                if reacts:
+                    msg.add_reaction.assert_awaited_once_with(emojis[0])
+                else:
+                    msg.add_reaction.assert_not_awaited()
+                msg.add_reaction.reset_mock()
 
     async def test_chat_nicknames_with_particles_and_sheet_prefixes(self):
         keys = {

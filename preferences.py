@@ -54,6 +54,31 @@ REPLIES = {
     "skip": ("레레는 대답하지 않을래요!", "으음… 다음 질문이요!", "레레는 못 들은 걸로 할게요!"),
 }
 
+DISLIKE_REPLIES = {
+    "like": ("아뇨! 레레는 좋아하는걸요!", "싫어하다니요! 레레가 얼마나 좋아하는데요!"),
+    "curious": ("싫은 건 아니에요! 아직 잘 모를 뿐이에요!", "으음… 조금 더 알아보고 대답해도 될까요?"),
+    "dislike": ("네… 레레는 별로 안 좋아해요!", "조금요… 레레 취향은 아닌 것 같아요!"),
+    "work": ("아뇨! 레레는 일하는 게 즐거워요!", "전혀요! 레레가 도와드릴 일 있나요?"),
+    "bug": ("아뇨! 꼬물거리는 게 얼마나 귀여운데요!", "그럴 리가요! 레레는 움직이는 게 신기해서 한참 구경해요!"),
+    "flat": ("아뇨! 레레의 소중한 후배인걸요!", "레레가 플랫을요?! 레레는 플랫이 정말 좋아요!"),
+    "self": ("아뇨! 레레는 레레가 좋아요!", "그럴 리가요! 오늘도 레레는 참 기특한걸요!"),
+    "friend": ("아뇨! 레레는 여러분이 정말 좋아요!", "그럴 리가요! 이렇게 얘기하는 게 얼마나 즐거운데요!"),
+    "trash": ("싫지만은 않아요! 다시 쓸 수 있는 것도 많거든요!", "레레는 분리수거하는 게 꽤 재밌어요!"),
+    "poop": ("으음… 그래도 비료로 쓰면 꽃이 잘 자란대요!", "싫다기보단… 조금 난처한 질문이네요!"),
+    "lie": ("네… 레레는 솔직한 게 좋아요!", "네! 거짓말을 하면 서로 믿기 어려워지잖아요…"),
+    "fight": ("네… 다들 사이좋게 지내면 좋겠어요!", "네! 싸우다가 누가 다치면 어떡해요!"),
+    "hurt_flat": ("네! 플랫을 괴롭히면 레레가 속상해요!", "당연하죠! 레레의 소중한 후배인걸요!"),
+    "hurt": ("네… 친구가 속상해하는 건 싫어요!", "네! 레레는 다들 웃고 있으면 좋겠어요!"),
+    "promise": ("네! 기다리던 친구가 실망할 거예요…", "네! 레레는 약속을 꼭 지키고 싶어요!"),
+    "break": ("네! 레레 아직 할 일이 많아요!!", "네! 고장 나면 여러분을 도와드릴 수 없잖아요…!"),
+    "ruin": ("네! 열심히 준비한 건데 너무 아까워요!", "네… 만든 사람이 속상해할 거예요!"),
+    "helpless": ("네… 레레도 도움이 되고 싶어요!", "네! 그래서 다른 방법도 열심히 찾아봐요!"),
+    "parting": ("네… 헤어지는 건 조금 슬퍼요!", "조금요… 그래도 다시 만날 날을 기다릴게요!"),
+    "forgotten": ("네… 레레를 잊지 말아 주세요!", "네… 가끔이라도 레레를 불러 주실 거죠?"),
+    "alone": ("아뇨! 그래도 같이 있으면 더 좋아요!", "싫진 않아요! 다들 언제 오실까 궁금하긴 해요!"),
+    "skip": REPLIES["skip"],
+}
+
 _SPECIAL = {
     "flat": ("플랫", "플랫이"),
     "self": ("레레", "너자신"),
@@ -70,16 +95,20 @@ _SPECIAL = {
 _TOPICS = {word: topic for topic, words in _SPECIAL.items() for word in words}
 
 
-def preference_topic(question: str) -> str | None:
+def parse_preference(question: str) -> tuple[str, str] | None:
     text = "".join(unicodedata.normalize("NFC", question).casefold().split()).strip(",，.!?！？~…")
-    match = re.fullmatch(r"(.+?)좋아(?:해(?:요)?|요|하니|하나요)?", text)
+    match = re.fullmatch(r"(.+?)(좋아|싫어)(?:해(?:요)?|요|하니|하나요)?", text)
     if not match or any(word in text for word in ("골라줘", "선택해줘")):
         return None
     subject = match[1]
     if subject in ("뭐", "뭐가", "뭘", "어떤게", "누가", "누굴") or re.search(
-        r"(?:^|\s)(?:안|더|뭐가|누가)\s*좋아", question
+        r"(?:^|\s)(?:안|더|뭐가|누가)\s*(?:좋아|싫어)", question
     ):
         return None
+    return preference_topic(subject), match[2]
+
+
+def preference_topic(subject: str) -> str:
     if len(subject) > 1 and subject[-1] in "을를이가은는" and subject not in _TOPICS and not subject.endswith(
         ("고양이", "떡볶이", "달팽이", "원숭이", "어린이", "놀이", "가을", "노을", "마을")
     ):

@@ -95,6 +95,31 @@ class RereChatTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.enterContext(patch.object(m, "_last_chat_reply", {}))
 
+    async def test_preference_chat_replies(self):
+        msg = NS(author=NS(bot=False), webhook_id=None, guild=NS(), channel=NS(id=11, send=AsyncMock()))
+        for msg.content in ("레레야 벌레 좋아?", "레레 벌레를 좋아해?", "레레야, 바퀴벌레 좋아해요?"):
+            await m.on_chat_rere_request(msg)
+        lines = [call.args[0] for call in msg.channel.send.await_args_list]
+        self.assertEqual(len(lines), 3)
+        self.assertTrue(all(line in m.preferences.REPLIES["bug"] for line in lines))
+        self.assertTrue(all(a != b for a, b in zip(lines, lines[1:])))
+
+    def test_fixed_preferences(self):
+        topic = m.preferences.preference_topic
+        for question, expected in (
+            ("일하는 거 좋아?", "work"), ("야근을 좋아해?", "work"), ("플랫이 좋아?", "flat"),
+            ("플랫을 괴롭히는 거 좋아?", "hurt_flat"), ("나 좋아해?", "friend"),
+            ("쓰레기 좋아?", "trash"), ("혼자 있는 걸 좋아?", "alone"),
+            ("고장나는 거 좋아?", "break"), ("이별 좋아?", "parting"),
+            ("시발 좋아?", "skip"), ("뭐 좋아해?", None), ("사과 안 좋아해?", None),
+            ("사과, 포도 중에 누가 좋아? 골라줘", None),
+        ):
+            self.assertEqual(topic(question), expected, question)
+        for subject, particle in (("사과", "를"), ("고양이", "를"), ("민트 초콜릿", "을"), ("디안", "을")):
+            expected = topic(subject + " 좋아?")
+            self.assertIn(expected, ("like", "curious", "dislike"))
+            self.assertEqual(topic(subject.replace(" ", "") + particle + " 좋아해?"), expected)
+
     async def test_cute_variants_and_no_repeat(self):
         msg = NS(author=NS(bot=False), webhook_id=None, guild=NS(), channel=NS(id=11, send=AsyncMock()))
         for phrase in ("레레 귀여워", "레레야 너무 귀여워!", "레레 진짜 귀엽다", "레레야 완전 귀엽네"):

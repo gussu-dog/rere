@@ -31,6 +31,7 @@ import forum_search
 import image_gallery
 import flat_link
 import duo_chat
+import preferences
 
 import aiohttp
 import discord
@@ -8403,9 +8404,10 @@ rere_duo = duo_chat.Dialogue(duo_chat.RERE)
 _last_chat_reply: dict[tuple[int, str], str] = {}
 
 
-def pick_chat_reply(channel_id: int, topic: str) -> str:
+def pick_chat_reply(channel_id: int, topic: str, options: tuple[str, ...] | None = None) -> str:
     key = (channel_id, topic)
-    options = RERE_CHAT_REPLIES[topic]
+    if options is None:
+        options = RERE_CHAT_REPLIES[topic]
     last = _last_chat_reply.get(key)
     line = random.choice(tuple(text for text in options if text != last) or options)
     if len(_last_chat_reply) >= 512 and key not in _last_chat_reply:
@@ -8506,6 +8508,12 @@ async def on_chat_rere_request(message: discord.Message) -> None:
         greeting = "귀여워"
     if greeting in RERE_CHAT_REPLIES:
         await message.channel.send(pick_chat_reply(message.channel.id, greeting))
+        return
+    preference = preferences.preference_topic(request_text)
+    if preference:
+        await message.channel.send(pick_chat_reply(
+            message.channel.id, f"취향/{preference}", preferences.REPLIES[preference]
+        ))
         return
     if not greeting:
         await message.channel.send(

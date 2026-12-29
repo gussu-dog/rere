@@ -104,6 +104,20 @@ class RereChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(line in m.preferences.REPLIES["bug"] for line in lines))
         self.assertTrue(all(a != b for a, b in zip(lines, lines[1:])))
 
+    async def test_positive_preferences_avoid_last_five_responses(self):
+        msg = NS(author=NS(bot=False), webhook_id=None, guild=NS(), channel=NS(id=11, send=AsyncMock()))
+        with patch.object(m.preferences, "preference_topic", return_value="like"), \
+                patch.object(m.random, "choice", side_effect=lambda options: options[0]):
+            for verb, replies in (("좋아", m.preferences.REPLIES), ("싫어", m.preferences.DISLIKE_REPLIES)):
+                msg.content = f"레레야 딸기 {verb}해?"
+                lines = []
+                for _ in range(12):
+                    await m.on_chat_rere_request(msg)
+                    line = msg.channel.send.await_args.args[0]
+                    self.assertIn(line, replies["like"])
+                    self.assertNotIn(line, lines[-5:])
+                    lines.append(line)
+
     async def test_dislike_questions(self):
         self.assertEqual(m.preferences.REPLIES.keys(), m.preferences.DISLIKE_REPLIES.keys())
         msg = NS(author=NS(bot=False), webhook_id=None, guild=NS(), channel=NS(id=11, send=AsyncMock()))

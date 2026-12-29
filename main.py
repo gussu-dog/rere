@@ -8404,18 +8404,18 @@ RERE_CHAT_REPLIES = {
 
 
 rere_duo = duo_chat.Dialogue(duo_chat.RERE)
-_last_chat_reply: dict[tuple[int, str], str] = {}
+_last_chat_reply: dict[tuple[int, str], tuple[str, ...]] = {}
 
 
-def pick_chat_reply(channel_id: int, topic: str, options: tuple[str, ...] | None = None) -> str:
+def pick_chat_reply(channel_id: int, topic: str, options: tuple[str, ...] | None = None, *, history: int = 1) -> str:
     key = (channel_id, topic)
     if options is None:
         options = RERE_CHAT_REPLIES[topic]
-    last = _last_chat_reply.get(key)
-    line = random.choice(tuple(text for text in options if text != last) or options)
+    recent = _last_chat_reply.get(key, ())
+    line = random.choice(tuple(text for text in options if text not in recent) or options)
     if len(_last_chat_reply) >= 512 and key not in _last_chat_reply:
         _last_chat_reply.pop(next(iter(_last_chat_reply)))
-    _last_chat_reply[key] = line
+    _last_chat_reply[key] = (*recent, line)[-history:]
     return line
 
 
@@ -8526,7 +8526,7 @@ async def on_chat_rere_request(message: discord.Message) -> None:
         topic, verb = preference
         replies = preferences.DISLIKE_REPLIES if verb == "싫어" else preferences.REPLIES
         await message.channel.send(pick_chat_reply(
-            message.channel.id, f"취향/{verb}/{topic}", replies[topic]
+            message.channel.id, f"취향/{verb}/{topic}", replies[topic], history=5 if topic == "like" else 1
         ))
         return
     if not greeting:

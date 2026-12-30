@@ -10,6 +10,20 @@ import duo_chat as duo
 
 
 class DuoTests(unittest.IsolatedAsyncioTestCase):
+    async def test_avatar_reaction_uses_each_bots_own_emoji(self):
+        for bot, rate, emoji_id in ((duo.RERE, .20, 1587720703359197325), (duo.FLAT, .05, 1587720707666743439)):
+            name, chance, emojis, weights = duo.MENTION_REACTIONS[bot]
+            self.assertEqual(rate, chance)
+            self.assertEqual(weights[0] / sum(weights), .50)
+            self.assertGreater(weights[0], max(weights[1:]))
+            msg = NS(content=f"우리 {name} 귀엽다", type=discord.MessageType.default, add_reaction=AsyncMock())
+            with patch.object(duo.random, "random", side_effect=[rate, 0]), \
+                    patch.object(duo.random, "choices", return_value=[emojis[0]]):
+                await duo.react_to_name(msg, bot)
+                msg.add_reaction.assert_not_awaited()
+                await duo.react_to_name(msg, bot)
+            msg.add_reaction.assert_awaited_once_with(f"<:rere:{emoji_id}>")
+
     async def test_rere_asides_rotate_only_for_real_flat(self):
         rere = duo.Dialogue(duo.RERE)
         channel = NS(id=11, send=AsyncMock())

@@ -24,6 +24,9 @@ from urllib.parse import quote
 
 import whispers
 import scheduled_messages
+import holiday_greetings
+import recovery
+import peer_watch
 import insanity
 import mafia_game
 import kitchen_raid as kitchen
@@ -1427,6 +1430,7 @@ intents.emojis_and_stickers = True
 intents.messages = True
 intents.message_content = True
 bot = commands.Bot(command_prefix=commands.when_mentioned, intents=intents)
+monitor = peer_watch.Monitor(bot, duo_chat.RERE)
 synced_guilds: set[int] = set()
 flat_webhooks: dict[int, discord.Webhook] = {}
 flat_webhook_locks: dict[int, asyncio.Lock] = {}
@@ -8965,7 +8969,13 @@ async def sync_guild_commands(guild: discord.Guild) -> None:
 
 
 @bot.event
+async def setup_hook() -> None:
+    monitor.configure(intents)
+
+
+@bot.event
 async def on_ready() -> None:
+    monitor.start()
     print(f"{bot.user} is online!")
     image_font_path = resolve_combat_font_path()
     print(
@@ -8996,18 +9006,21 @@ async def on_guild_join(guild: discord.Guild) -> None:
         print(f"Command registration failed for new guild ({type(exc).__name__}).")
 
 
-async def main() -> None:
+async def main() -> int | None:
     token = os.getenv(DISCORD_TOKEN_VARIABLE, "").strip()
     if not token:
         raise RuntimeError(f"{DISCORD_TOKEN_VARIABLE} 환경 변수가 설정되지 않았습니다. 호스팅 환경변수에 봇 토큰을 등록해 주세요.")
     try:
-        await bot.start(token)
+        async with bot:
+            return await recovery.run(bot, token)
     finally:
+        monitor.poll.cancel()
         await registry.close()
 
 
 whispers.install(bot, registry.selections_path.parent)
 scheduled_messages.install(bot, registry.selections_path.parent)
+holiday_greetings.install(bot, registry.selections_path.parent)
 mafia_game.install(bot, registry)
 forum_warm_complete = forum_search.install(bot, registry.selections_path.parent)
 image_gallery.install(bot, registry.selections_path.parent, forum_warm_complete)
@@ -9015,4 +9028,6 @@ bot.add_listener(on_chat_rere_request, "on_message")
 kitchen.bind(globals())
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    restart_delay = asyncio.run(main())
+    if restart_delay:
+        recovery.restart(restart_delay)

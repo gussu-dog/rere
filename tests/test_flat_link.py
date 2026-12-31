@@ -119,7 +119,7 @@ class DuoTests(unittest.IsolatedAsyncioTestCase):
             msg.add_reaction.assert_not_awaited()
             await m.on_chat_rere_request(msg)
         msg.add_reaction.assert_awaited_once()
-        self.assertIn(msg.add_reaction.await_args.args[0], ("👀", "😊", "👋", "✨"))
+        self.assertIn(msg.add_reaction.await_args.args[0], ("<:rere:1587720703359197325>", "👀", "😊", "👋", "✨"))
         with patch.object(duo.random, "random", return_value=0):
             for msg.content in ("플랫아 레레 귀엽지?", "/검색 레레", "레레야 테스트", "오늘 플랫 봤어?"):
                 await m.on_chat_rere_request(msg)

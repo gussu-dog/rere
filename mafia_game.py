@@ -90,6 +90,7 @@ class Game:
     discussion_proposal: str = ""
     private_recipients: dict[int, discord.Interaction] = field(default_factory=dict)
     night_inbox_offsets: dict[int, int] = field(default_factory=dict)
+    night_confirmations: dict[int, discord.Interaction] = field(default_factory=dict)
     night_history: dict[int, set[int]] = field(default_factory=dict)
     night_selections: dict[int, int | None] | None = None
     invalid_selections: set[int] = field(default_factory=set)
@@ -149,6 +150,7 @@ class Game:
                 or player.role == "군인" and not player.used)
 
     def prepare_night(self) -> None:
+        self.night_confirmations.clear()
         if self.night_selections is not None:
             self.night_selections.clear()
         self.invalid_selections.clear()
@@ -267,7 +269,8 @@ class Game:
         for uid, target in actions.items():
             if uid not in blocked and target is not None and self.players[target].alive:
                 self.night_history.setdefault(uid, set()).add(target)
-        protected = set()
+        protected = {}
+        healed = set()
         articles = []
         medium_targets = []
         for uid, target in actions.items():
@@ -289,8 +292,7 @@ class Game:
             elif player.role == "영매":
                 medium_targets.append((uid, target))
             elif player.role == "의사":
-                protected.add(target)
-                player.inbox.append(f"{self.day}일 밤 · {subject.name} 보호에 성공했어요.")
+                protected[target] = player
             elif player.role == "경찰":
                 result = "마피아팀" if subject.role in MAFIA - {"스파이"} else "시민팀"
                 if uid in falsified:
@@ -312,23 +314,29 @@ class Game:
         manipulated = any(p.role == "해커" and self.team_access(p) and p.player_id not in blocked for p in self.alive())
         self.news = []
         dead = set()
+        targeted = set()
         for uid, victim in self.attacks.items():
             attacker = self.players[uid]
             if uid not in active or uid in blocked or victim is None or not self.can_attack(attacker):
                 continue
+            targeted.add(victim)
             self.night_history.setdefault(uid, set()).add(victim)
             if not self.check(attacker, attack=True, automatic=attacker.role == "마피아" and manipulated):
                 continue
             if victim in protected:
+                healed.add(victim)
                 attacker.inbox.append(f"{self.day}일 밤 · {self.players[victim].name} 공격이 보호에 막혔어요.")
                 continue
             guard = next((uid for uid, guarded in guards.items()
                           if guarded == victim and uid != victim and uid not in dead and not self.players[uid].used), None)
             if guard is not None:
+                guards.pop(guard)
                 soldier = self.players[guard]
                 soldier.used = True
                 self.players[victim].inbox.append(f"{self.day}일 밤 · {soldier.name}가 공격을 대신 맞아주었어요.")
                 attacker.inbox.append(f"{self.day}일 밤 · {soldier.name}가 {self.players[victim].name}의 공격을 대신 맞았어요.")
+                if guard in protected:
+                    healed.add(guard)
                 if guard in protected or self.check(soldier):
                     soldier.inbox.append(f"{self.day}일 밤 · {self.players[victim].name}를 지키고 공격을 버텼어요.")
                 else:
@@ -343,6 +351,14 @@ class Game:
             else:
                 dead.add(victim)
                 attacker.inbox.append(f"{self.day}일 밤 · {player.name} 공격에 성공했어요.")
+        for target, doctor in protected.items():
+            result = "치료했어요." if target in healed else "치료할 필요가 없었어요."
+            doctor.inbox.append(f"{self.day}일 밤 · 치료 대상 {self.players[target].name} · {result}")
+        for uid, target in guards.items():
+            if uid in dead:
+                continue
+            result = "대신 맞을 공격이 없었어요." if target in targeted else "공격받지 않았어요."
+            self.players[uid].inbox.append(f"{self.day}일 밤 · 보호 대상 {self.players[target].name} · {result}")
         for uid in sorted(dead):
             self.players[uid].alive = False
             self.news.append(f"{self.players[uid].name}님이 밤사이 사망했어요.")
@@ -565,7 +581,7 @@ async def phase_clock(game: Game, revision: int) -> None:
 
 
 async def send_night_results(game: Game) -> None:
-    cards: dict[int, list[str]] = {}
+    cards: dict[int, list[tuple[int, str]]] = {}
     for actor, offset in game.night_inbox_offsets.items():
         player = game.players[actor]
         details = [player.name, f"{game.day}일째 밤 · 행동 결과"]
@@ -585,25 +601,38 @@ async def send_night_results(game: Game) -> None:
         results = player.inbox[offset:]
         details.extend(["", *(results or ["이번 밤에는 별도 판정 결과가 없어요."])])
         details.append(f"현재 상태 · {'생존' if player.alive else '탈락'}")
-        cards.setdefault(player.owner_id, []).append(code_box("\n".join(details)[:1700]))
+        cards.setdefault(player.owner_id, []).append((actor, code_box("\n".join(details)[:1700])))
     for owner, player_cards in cards.items():
         recipient = game.private_recipients.get(owner)
-        if recipient is None:
-            continue
         chunks = []
         message = "밤이 끝났어요! 캐릭터들의 행동 결과를 알려드릴게요.\n"
-        for card in player_cards:
+        batch = []
+        for actor, card in player_cards:
             if len(message) + len(card) + 2 > 1900:
-                chunks.append(message)
+                chunks.append((message, batch))
                 message = ""
+                batch = []
             message += "\n" + card
-        if message:
-            chunks.append(message)
-        try:
-            for chunk in chunks:
-                await recipient.followup.send(chunk, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
-        except (discord.HTTPException, OSError) as exc:
-            print(f"Mafia private night results failed ({type(exc).__name__}).", flush=True)
+            batch.append((actor, card))
+        chunks.append((message, batch))
+        for chunk, entries in chunks:
+            if recipient is not None:
+                try:
+                    await recipient.followup.send(chunk, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+                    continue
+                except (discord.HTTPException, OSError) as exc:
+                    print(f"Mafia private night results failed ({type(exc).__name__}).", flush=True)
+            # Never edit a public panel or another character's confirmation.
+            for actor, card in entries:
+                confirmation = game.night_confirmations.get(actor)
+                if confirmation is None or confirmation.user.id != owner:
+                    continue
+                try:
+                    await confirmation.edit_original_response(content=card, view=None,
+                                                              allowed_mentions=discord.AllowedMentions.none())
+                except (discord.HTTPException, OSError) as exc:
+                    print(f"Mafia private result edit failed ({type(exc).__name__}).", flush=True)
+    game.night_confirmations.clear()
 
 
 async def finish_phase(game: Game, *, expired: bool = False) -> None:
@@ -776,6 +805,8 @@ class TargetSelect(discord.ui.Select):
                 return
             await interaction.response.defer()
             game.private_recipients[interaction.user.id] = interaction
+            if valid_phase == "밤" and getattr(interaction, "message", None) and interaction.message.flags.ephemeral:
+                game.night_confirmations[self.player_id] = interaction
             if self.kind == "hidden":
                 game.choose_night_target(self.player_id, target)
             else:

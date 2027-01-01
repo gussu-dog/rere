@@ -557,6 +557,32 @@ class MafiaTests(unittest.TestCase):
         self.assertIn("P4", own_text)
         self.assertNotIn("조사 결과", own_text)
 
+    def test_failed_night_alert_updates_only_private_selection(self):
+        for private in (True, False):
+            game = fixture(["마피아", "경찰", "의사", "군인"])
+            m.sessions[10] = game
+            game.players[1].owner_id = 99
+            game.night_selections = {}
+            game.prepare_night()
+            interaction = S(user=S(id=99), response=S(defer=AsyncMock()),
+                            message=S(flags=S(ephemeral=private)), edit_original_response=AsyncMock())
+            select = m.TargetSelect(game, 1, "hidden")
+            select._values = ["2"]
+            run(select.callback(interaction))
+            interaction.edit_original_response.reset_mock()
+            game.private_recipients[99] = S(followup=S(send=AsyncMock(side_effect=OSError)))
+            with patch.object(m.random, "randint", return_value=100):
+                run(m.finish_phase(game, expired=True))
+            if private:
+                interaction.edit_original_response.assert_awaited_once()
+                content = interaction.edit_original_response.await_args.kwargs["content"]
+                self.assertIn("공격이 빗나갔어요.", content)
+                self.assertIn("선택 대상 · P2", content)
+                self.assertNotIn("조사 결과", content)
+            else:
+                interaction.edit_original_response.assert_not_awaited()
+            self.assertFalse(game.night_confirmations)
+
     def test_expired_private_notification_does_not_block_other_players(self):
         game = fixture(["마피아", "경찰", "의사", "군인"])
         game.prepare_night()
@@ -600,6 +626,57 @@ class MafiaTests(unittest.TestCase):
             failed.resolve_night()
         self.assertEqual(failed.players[2].connected_day, 0)
         self.assertFalse(any("방해" in item for item in failed.players[1].inbox))
+
+    def test_doctor_only_reports_actual_healing_once(self):
+        for victim, roll, result in [(3, 1, "치료했어요."), (4, 1, "치료할 필요가 없었어요."),
+                                     (3, 100, "치료할 필요가 없었어요.")]:
+            game = fixture(["마피아", "의사", "경찰", "탐정", "스파이", "영매"])
+            game.players[5].connected_day = 1
+            game.actions = {2: 3}
+            game.attacks = {1: victim, 5: victim}
+            with patch.object(m.random, "randint", side_effect=[1, roll, roll]):
+                game.resolve_night()
+            self.assertEqual(game.players[2].inbox[1:], [f"1일 밤 · 치료 대상 P3 · {result}"])
+            self.assertNotIn("치료 대상", str(game.news))
+            self.assertTrue(game.players[3].alive)
+
+    def test_doctor_heals_self_or_intercepting_soldier(self):
+        for target in (2, 3):
+            game = fixture(["마피아", "의사", "군인", "경찰"])
+            game.actions = {2: target, 3: 4}
+            game.attacks = {1: 2 if target == 2 else 4}
+            with patch.object(m.random, "randint", side_effect=[1, 1]):
+                game.resolve_night()
+            self.assertIn(f"치료 대상 P{target} · 치료했어요.", game.players[2].inbox[-1])
+            self.assertEqual(len(game.alive()), 4)
+
+    def test_failed_doctor_does_not_learn_whether_target_was_attacked(self):
+        game = fixture(["마피아", "의사", "경찰", "탐정"])
+        game.actions = {2: 3}
+        game.attacks = {1: 3}
+        with patch.object(m.random, "randint", side_effect=[100, 1]):
+            game.resolve_night()
+        self.assertEqual(game.players[2].inbox[1:], [m.FAILURE_HINTS["의사"]])
+        self.assertFalse(game.players[3].alive)
+
+    def test_soldier_receives_private_result_when_target_is_not_attacked(self):
+        game = fixture(["마피아", "군인", "경찰", "의사"])
+        game.actions = {2: 3}
+        game.attacks = {1: 4}
+        game.resolve_night()
+        self.assertEqual(game.players[2].inbox, ["1일 밤 · 보호 대상 P3 · 공격받지 않았어요."])
+        self.assertFalse(game.players[2].used)
+        self.assertNotIn("보호 대상", str(game.news))
+
+    def test_soldier_reports_no_interception_for_missed_or_prevented_attack(self):
+        for roll, actions in [(100, {2: 3}), (1, {2: 3, 4: 3})]:
+            game = fixture(["마피아", "군인", "경찰", "의사"])
+            game.actions = actions
+            game.attacks = {1: 3}
+            with patch.object(m.random, "randint", return_value=roll):
+                game.resolve_night()
+            self.assertEqual(game.players[2].inbox, ["1일 밤 · 보호 대상 P3 · 대신 맞을 공격이 없었어요."])
+            self.assertFalse(game.players[2].used)
 
     def test_soldier_intercepts_once_and_failed_health_kills_soldier_not_target(self):
         game = fixture(["마피아", "군인", "경찰", "스파이", "의사", "탐정"])

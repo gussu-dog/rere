@@ -114,7 +114,7 @@ class MafiaTests(unittest.TestCase):
             self.assertFalse(game.attacks)
 
     def test_one_owner_controls_multiple_independent_characters(self):
-        game = fixture(["마피아", "경찰", "의사", "기자"])
+        game = fixture(["마피아", "경찰", "의사", "해커"])
         m.sessions[10] = game
         for player in game.players.values():
             player.owner_id = 99
@@ -139,7 +139,7 @@ class MafiaTests(unittest.TestCase):
             self.assertIn("P2", interaction.response.send_message.call_args.args[0])
             self.assertNotIn("경찰", interaction.response.send_message.call_args.args[0])
             run(panel.callback_for("내 역할 / 결과", 4)(interaction))
-            self.assertNotIn("기자", interaction.response.send_message.call_args.args[0])
+            self.assertNotIn("해커", interaction.response.send_message.call_args.args[0])
         m.sessions.clear()
 
     def test_character_registration_is_per_character_and_checks_duplicates(self):
@@ -381,6 +381,46 @@ class MafiaTests(unittest.TestCase):
         self.assertIs(game.message, previous)
         previous.edit.assert_awaited_once()
 
+    def test_reselect_in_same_private_view_until_last_submission(self):
+        for phase, kind in (("밤", "hidden"), ("투표", "vote")):
+            game = fixture(["마피아", "경찰", "의사", "군인"])
+            m.sessions[10] = game
+            game.phase = phase
+            game.night_selections = {}
+            game.prepare_night()
+            game.players[1].owner_id = 99
+            panel = m.GameView(game)
+            interaction = S(user=S(id=99), response=S(defer=AsyncMock(), send_message=AsyncMock()),
+                            edit_original_response=AsyncMock(), followup=S(send=AsyncMock()))
+            view = m.CharacterActionView(panel, game.players[1])
+            select = view.children[0]
+            self.assertEqual(select.kind, kind)
+            for value in ("2", "skip", "3"):
+                select._values = [value]
+                run(select.callback(interaction))
+                self.assertIs(interaction.edit_original_response.await_args.kwargs["view"], view)
+                reopened = m.CharacterActionView(panel, game.players[1]).children[0]
+                for picker in (select, reopened):
+                    self.assertEqual([o.value for o in picker.options if o.default], [value])
+                choices = game.attacks if phase == "밤" else game.votes
+                self.assertEqual(choices, {1: None if value == "skip" else int(value)})
+            if phase == "밤":
+                game.choose_night_target(2, None)
+                game.choose_night_target(3, None)
+            else:
+                game.votes.update({2: None, 3: None, 4: None})
+            with patch.object(m.random, "choice", return_value=2):
+                run(m.advance_if_ready(game))
+            self.assertNotEqual(game.phase, phase)
+            select._values = ["2"]
+            run(select.callback(interaction))
+            interaction.response.send_message.assert_awaited_once()
+            self.assertEqual(choices[1], 3)
+            if phase == "밤":
+                self.assertFalse(game.players[3].alive)
+            else:
+                self.assertEqual(game.nominee, 3)
+
     def test_last_required_selection_advances_once_and_passive_roles_do_not_wait(self):
         game = fixture(["마피아", "경찰", "의사", "군인"])
         m.sessions[10] = game
@@ -391,7 +431,7 @@ class MafiaTests(unittest.TestCase):
         interaction = S(user=S(id=99), response=S(defer=AsyncMock(), send_message=AsyncMock()),
                         edit_original_response=AsyncMock(), followup=S(send=AsyncMock()))
         with patch.object(m, "refresh", AsyncMock()) as refresh:
-            for actor, kind in [(2, "action"), (3, "action"), (4, "action")]:
+            for actor, kind in [(2, "action"), (3, "action")]:
                 select = m.TargetSelect(game, actor, kind)
                 select._values = ["skip"]
                 run(select.callback(interaction))
@@ -400,6 +440,7 @@ class MafiaTests(unittest.TestCase):
             select._values = ["skip"]
             run(select.callback(interaction))
             self.assertEqual(game.phase, "토론")
+            self.assertIsNone(interaction.edit_original_response.await_args.kwargs["view"])
             revision = game.revision
             run(select.callback(interaction))
             self.assertEqual(game.revision, revision)
@@ -460,7 +501,10 @@ class MafiaTests(unittest.TestCase):
         self.assertIsNotNone(game.actions[5])
         self.assertIn(4, game.contact_attempts)
         self.assertNotIn(5, game.contact_attempts)
+        self.assertNotIn(6, game.actions)
+        game.assign_random_night_targets()
         self.assertIsNotNone(game.actions[6])
+        self.assertNotIn("시간 초과", game.players[6].inbox[-1])
         self.assertTrue(game.all_choices_ready())
         self.assertFalse(game.players[2].inbox)
         self.assertIn("자동", game.players[3].inbox[-1])
@@ -794,7 +838,7 @@ class MafiaTests(unittest.TestCase):
         self.assertIsNone(first.edit.call_args.kwargs["view"])
         self.assertIsNone(second.edit.call_args.kwargs["view"])
 
-    def test_medium_is_random_citizen_role_and_can_select_dead_characters(self):
+    def test_medium_draws_from_living_and_dead_and_cannot_pick_manually(self):
         game = fixture([""] * 4)
         with patch.object(m.random, "sample", return_value=["영매"]), patch.object(m.random, "shuffle"):
             game.start()
@@ -814,6 +858,10 @@ class MafiaTests(unittest.TestCase):
         interaction = S(user=S(id=99), response=S(defer=AsyncMock(), send_message=AsyncMock()), edit_original_response=AsyncMock())
         with patch.object(m, "refresh", AsyncMock()):
             run(choice.callback(interaction))
+        self.assertNotIn(4, game.actions)
+        with patch.object(m.random, "choice", return_value=2) as draw:
+            game.assign_random_night_targets()
+            draw.assert_called_once_with([1, 2, 3])
         self.assertEqual(game.actions[4], 2)
 
     def test_medium_hears_only_written_will_or_empty_whisper(self):
@@ -862,7 +910,7 @@ class MafiaTests(unittest.TestCase):
         recipient = S(followup=S(send=AsyncMock()))
         game.private_recipients = {99: recipient}
         m.sessions[10] = game
-        with patch.object(m, "refresh", AsyncMock()):
+        with patch.object(m, "refresh", AsyncMock()), patch.object(m.random, "choice", return_value=3):
             run(m.finish_phase(game))
         messages = recipient.followup.send.call_args_list
         self.assertEqual(len(messages), 2)
@@ -909,16 +957,18 @@ class MafiaTests(unittest.TestCase):
         panel = m.GameView(game)
         expected = None
         for player in game.alive():
-            select = m.CharacterActionView(panel, player).children[0]
+            children = m.CharacterActionView(panel, player).children
+            if player.role in m.RANDOM_NIGHT_ROLES:
+                self.assertFalse(children)
+                self.assertIn("무작위", m.role_details(game, player, results=False))
+                continue
+            select = children[0]
             self.assertEqual(select.kind, "hidden")
             options = [(option.value, option.label) for option in select.options]
             if expected is None:
                 expected = options
-            if player.role == "영매":
-                self.assertIn("6", [value for value, label in options])
-            else:
-                self.assertEqual(options, expected)
-                self.assertNotIn("6", [value for value, label in options])
+            self.assertEqual(options, expected)
+            self.assertNotIn("6", [value for value, label in options])
             card = m.role_details(game, player, results=False)
             self.assertNotIn(player.role, card)
             self.assertNotIn("성공률", card)
@@ -931,24 +981,70 @@ class MafiaTests(unittest.TestCase):
         self.assertEqual(m.FAILURE_HINTS["탐정"], m.FAILURE_HINTS["기자"])
         self.assertEqual(m.FAILURE_HINTS["스파이"], m.FAILURE_HINTS["해커"])
 
-    def test_hidden_choices_route_to_real_abilities_and_wait_for_every_character(self):
+    def test_hidden_choices_wait_only_for_manual_roles(self):
         game = fixture(["마피아", "경찰", "의사", "군인"])
         game.night_selections = {}
         game.prepare_night()
         game.choose_night_target(1, 2)
         self.assertEqual(game.attacks, {1: 2})
         game.choose_night_target(2, 1)
+        self.assertFalse(game.all_choices_ready())
         game.choose_night_target(3, 3)
         self.assertEqual(game.actions[3], 3)
-        self.assertFalse(game.all_choices_ready())
-        game.choose_night_target(4, 2)
         self.assertTrue(game.all_choices_ready())
-        game.resolve_night()
+        game.choose_night_target(4, 1)
+        self.assertNotIn(4, game.actions)
+        with patch.object(m.random, "choice", return_value=2) as draw:
+            run(m.finish_phase(game))
+            draw.assert_called_once_with([1, 2, 3])
         self.assertTrue(game.players[2].alive)
         self.assertTrue(game.players[4].used)
         game.votes = {p.player_id: None for p in game.alive()}
         game.resolve_vote()
         self.assertEqual(game.night_selections, {})
+
+    def test_random_citizen_targets_are_private_once_per_night_and_vote_normally(self):
+        for role in ("탐정", "기자", "군인", "영매"):
+            game = fixture(["마피아", "경찰", "의사", role, "스파이"])
+            game.players[5].alive = False
+            game.players[4].owner_id = 99
+            game.night_selections = {}
+            game.prepare_night()
+            m.sessions[10] = game
+            interaction = S(user=S(id=99), response=S(defer=AsyncMock()), followup=S(send=AsyncMock()))
+            run(m.GameView(game).callback_for("행동")(interaction))
+            card = interaction.followup.send.await_args
+            self.assertTrue(card.kwargs["ephemeral"])
+            self.assertIsNone(card.kwargs["view"])
+            self.assertNotIn(role, card.args[0])
+            with patch.object(m.random, "choice", return_value=2) as draw:
+                game.assign_random_night_targets()
+                game.assign_random_night_targets()
+                draw.assert_called_once_with([1, 2, 3, 5] if role == "영매" else [1, 2, 3])
+            game.choose_night_target(1, 4)
+            game.choose_night_target(2, None)
+            game.choose_night_target(3, None)
+            run(m.finish_phase(game, expired=True))
+            results = [call for call in interaction.followup.send.await_args_list if "행동 결과" in call.args[0]]
+            self.assertEqual(len(results), 1)
+            self.assertTrue(results[0].kwargs["ephemeral"])
+            self.assertIn("무작위 대상 · P2", results[0].args[0])
+            self.assertNotIn("무작위 대상", game.render())
+            game.players[4].alive = True
+            game.phase = "투표"
+            self.assertEqual(m.CharacterActionView(m.GameView(game), game.players[4]).children[0].kind, "vote")
+
+    def test_spent_one_time_roles_do_not_draw_again(self):
+        game = fixture(["마피아", "경찰", "의사", "기자", "군인"])
+        game.players[4].used = game.players[5].used = True
+        game.night_selections = {}
+        game.prepare_night()
+        with patch.object(m.random, "choice") as draw:
+            game.assign_random_night_targets()
+            draw.assert_not_called()
+        for uid in (1, 2, 3):
+            game.choose_night_target(uid, None)
+        self.assertTrue(game.all_choices_ready())
 
     def test_hidden_invalid_target_preserves_secret_and_timeout_choices_are_valid(self):
         game = fixture(["마피아", "경찰", "의사", "군인"])

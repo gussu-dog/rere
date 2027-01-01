@@ -12,6 +12,7 @@ import flat_link
 from discord import app_commands
 
 MAFIA = {"마피아", "스파이", "해커"}
+RANDOM_NIGHT_ROLES = {"탐정", "기자", "군인", "영매"}
 PHASE_SECONDS = {"밤": 120, "토론": 600, "투표": 60, "최후변론": 60, "처형 투표": 60}
 DESCRIPTIONS = {
     "마피아": "매일 밤 기본 70%로 한 명을 공격해요. 접선한 해커가 살아 있으면 공격 판정이 자동 성공해요.",
@@ -19,10 +20,10 @@ DESCRIPTIONS = {
     "해커": "마피아를 고르면 바로 접선하고 다음 밤부터 마피아의 공격 판정을 자동 성공시켜요. 그 외에는 능력을 방해하고 조사 결과를 거짓 정보로 바꿔요.",
     "경찰": "추적·수사과학·관찰력 수치를 합산해 진영을 조사해요. 스파이는 시민팀으로 보여요.",
     "의사": "응급처치·의료·의학 수치를 합산해 한 명을 보호해요. 자신도 선택할 수 있어요.",
-    "탐정": "추적·수사과학·관찰력 수치를 합산해 대상의 밤 행동 대상을 알아내요.",
-    "기자": "자료조사로 정확한 역할을 취재해 다음 아침 공개해요. 성공은 게임 중 한 번이고 실패하면 다시 시도할 수 있어요.",
-    "군인": "선택한 상대에게 들어온 공격을 한 번 대신 맞아요. 건강 기반 판정에 성공하면 버티고, 실패하면 대신 탈락해요.",
-    "영매": "정신력·오컬트 수치를 합산해 사망자의 유언을 듣거나, 생존자가 밤에 선택했던 사망자들의 흔적을 살펴봐요.",
+    "탐정": "추적·수사과학·관찰력 수치를 합산해 무작위로 정해진 한 명의 밤 행동을 추적해요.",
+    "기자": "자료조사로 무작위 대상의 역할을 취재해 다음 아침 공개해요. 성공은 게임 중 한 번이고 실패하면 다음 밤에 다시 시도해요.",
+    "군인": "무작위로 정해진 한 명의 공격을 대신 맞아요. 건강 판정에 성공하면 버티고, 실패하면 대신 탈락해요.",
+    "영매": "생존자와 사망자 중 한 명이 무작위로 정해져요. 사망자라면 유언을 듣고, 생존자라면 그 사람이 밤 행동 대상으로 선택했던 사망자의 이름을 확인해요.",
 }
 ROLE_SKILLS = {
     "마피아": {"사격"}, "스파이": {"은밀행동"}, "해커": {"자료조사"},
@@ -175,6 +176,8 @@ class Game:
                 self.actions.setdefault(player.player_id, None)
 
     def choose_night_target(self, actor: int, target: int | None) -> None:
+        if self.players[actor].role in RANDOM_NIGHT_ROLES:
+            return
         if self.night_selections is None:
             self.night_selections = {}
         self.night_selections[actor] = target
@@ -209,7 +212,7 @@ class Game:
     def fill_missing_night_choices(self) -> None:
         if self.night_selections is not None:
             for player in self.alive():
-                if player.player_id in self.night_selections:
+                if player.role in RANDOM_NIGHT_ROLES or player.player_id in self.night_selections:
                     continue
                 kind = "attack" if self.can_attack(player) else "action"
                 candidates = target_candidates(self, player.player_id, kind)
@@ -219,6 +222,8 @@ class Game:
                 player.inbox.append(f"{self.day}일 밤 · 시간 초과로 대상을 자동 선택했어요. {name}")
             return
         for player in self.alive():
+            if player.role in RANDOM_NIGHT_ROLES:
+                continue
             if player.player_id not in self.actions:
                 if self.needs_night_action(player):
                     kind = "contact" if player.role == "스파이" and not player.connected_day else "action"
@@ -232,10 +237,11 @@ class Game:
 
     def all_choices_ready(self) -> bool:
         if self.phase == "밤":
+            manual = [p for p in self.alive() if p.role not in RANDOM_NIGHT_ROLES]
             if self.night_selections is not None:
-                return all(p.player_id in self.night_selections for p in self.alive())
+                return all(p.player_id in self.night_selections for p in manual)
             return all((not self.needs_night_action(p) or p.player_id in self.actions)
-                       and (not self.can_attack(p) or p.player_id in self.attacks) for p in self.alive())
+                       and (not self.can_attack(p) or p.player_id in self.attacks) for p in manual)
         if self.phase == "투표":
             return all(p.player_id in self.votes for p in self.alive())
         if self.phase == "처형 투표":
@@ -260,6 +266,19 @@ class Game:
         if not success:
             player.inbox.append(FAILURE_HINTS[player.role])
         return success
+
+    def assign_random_night_targets(self) -> None:
+        for player in self.alive():
+            uid = player.player_id
+            if player.role not in RANDOM_NIGHT_ROLES or not self.needs_night_action(player) or uid in self.actions:
+                continue
+            candidates = target_candidates(self, uid, "action")
+            target = random.choice(candidates) if candidates else None
+            self.actions[uid] = target
+            if self.night_selections is not None:
+                self.night_selections[uid] = target
+            name = self.players[target].name if target is not None else "없음"
+            player.inbox.append(f"{self.day}일 밤 · 무작위 대상 · {name}")
 
     def resolve_night(self) -> None:
         self.vote_summary.clear()
@@ -481,7 +500,11 @@ class Game:
         if not self.players:
             lines.append("아직 참가한 캐릭터가 없어요.")
         if self.phase == "밤":
-            submitted = len(self.night_selections) if self.night_selections is not None else len(self.actions)
+            if self.night_selections is not None:
+                submitted = sum(p.role in RANDOM_NIGHT_ROLES or p.player_id in self.night_selections for p in self.alive())
+            else:
+                submitted = sum(p.role in RANDOM_NIGHT_ROLES or p.player_id in (
+                    self.attacks if self.can_attack(p) else self.actions) for p in self.alive())
             lines.extend(["", f"밤 행동 {submitted}/{len(self.alive())}"])
         elif self.phase == "투표":
             lines.extend(["", f"투표 완료 {len(self.votes)}/{len(self.alive())}"])
@@ -603,7 +626,10 @@ async def send_night_results(game: Game) -> None:
     for actor, offset in game.night_inbox_offsets.items():
         player = game.players[actor]
         details = [player.name, f"{game.day}일째 밤 · 행동 결과"]
-        if game.night_selections is not None:
+        if player.role in RANDOM_NIGHT_ROLES:
+            if actor not in game.actions or game.actions[actor] is None:
+                details.append("이번 밤에는 사용할 능력이 없어요.")
+        elif game.night_selections is not None:
             target = game.night_selections.get(actor)
             name = game.players[target].name if target is not None else "사용하지 않기"
             details.append(f"선택 대상 · {name}")
@@ -659,6 +685,7 @@ async def finish_phase(game: Game, *, expired: bool = False) -> None:
     if phase == "밤":
         if expired:
             game.fill_missing_night_choices()
+        game.assign_random_night_targets()
         game.resolve_night()
     elif phase == "투표":
         if expired:
@@ -798,6 +825,11 @@ class TargetSelect(discord.ui.Select):
             value=str(target),
         ) for target in target_candidates(game, player_id, kind)]
         options.append(discord.SelectOption(label="사용하지 않기 / 기권", value="skip"))
+        choices = {"hidden": game.night_selections, "vote": game.votes, "attack": game.attacks}.get(kind, game.actions)
+        if choices and player_id in choices:
+            current = choices[player_id]
+            for option in options:
+                option.default = option.value == ("skip" if current is None else str(current))
         super().__init__(placeholder="대상을 골라 주세요", options=options)
         self.game, self.player_id, self.kind = game, player_id, kind
         self.revision = game.revision
@@ -806,6 +838,9 @@ class TargetSelect(discord.ui.Select):
         game = self.game
         async with game.lock:
             valid_phase = "투표" if self.kind == "vote" else "밤"
+            if valid_phase == "밤" and game.players[self.player_id].role in RANDOM_NIGHT_ROLES:
+                await interaction.response.send_message("밤 행동 대상을 직접 선택할 수 없어요.", ephemeral=True)
+                return
             if (interaction.user.id != game.players[self.player_id].owner_id or game.phase != valid_phase
                     or game.revision != self.revision or sessions.get(game.channel_id) is not game
                     or not game.players[self.player_id].alive):
@@ -834,8 +869,15 @@ class TargetSelect(discord.ui.Select):
                     game.contact_attempts.add(self.player_id)
                 elif self.kind == "action":
                     game.contact_attempts.discard(self.player_id)
-            name = game.players[target].name if target is not None else "기권"
-            await interaction.edit_original_response(content=f"**{discord.utils.escape_markdown(game.players[self.player_id].name)}** 선택 완료!\n> {discord.utils.escape_markdown(name)}", view=None)
+            name = game.players[target].name if target is not None else ("기권" if self.kind == "vote" else "사용하지 않기")
+            content = f"**{discord.utils.escape_markdown(game.players[self.player_id].name)}** 선택 완료!\n> {discord.utils.escape_markdown(name)}"
+            view = None
+            if not game.all_choices_ready():
+                content += "\n단계가 넘어가기 전까지 아래에서 다시 고를 수 있어요!"
+                for option in self.options:
+                    option.default = option.value == self.values[0]
+                view = self.view
+            await interaction.edit_original_response(content=content, view=view, allowed_mentions=discord.AllowedMentions.none())
             if not await advance_if_ready(game):
                 await refresh(game)
 
@@ -1048,6 +1090,9 @@ def role_details(game: Game, player: Player, *, results: bool = True) -> str:
     details = [player.name, f"상태 · {'생존' if player.alive else '탈락'}"]
     if player.inherited_mafia and not results and game.phase == "밤" and player.alive:
         details.append("마피아 역할을 이어받았어요! 공격할 대상을 골라 주세요.")
+    if not results and game.phase == "밤" and player.role in RANDOM_NIGHT_ROLES:
+        details.append("밤이 끝나면 대상이 무작위로 정해져요!" if game.needs_night_action(player)
+                       else "이번 밤에는 사용할 능력이 없어요.")
     if results and game.team_access(player):
         partners = ", ".join(p.name for p in game.players.values()
                              if p.player_id != player.player_id and game.team_access(p))
@@ -1063,6 +1108,8 @@ class CharacterActionView(MafiaView):
         super().__init__(timeout=None)
         self.panel, self.player_id = panel, player.player_id
         game = panel.game
+        if game.phase == "밤" and player.role in RANDOM_NIGHT_ROLES:
+            return
         kind = "vote" if game.phase == "투표" else "hidden"
         self.add_item(TargetSelect(game, player.player_id, kind))
         if game.phase == "밤" and game.team_chat_available(player):
@@ -1219,7 +1266,8 @@ class GameView(MafiaView):
                             continue
                         await interaction.followup.send(
                             code_box(role_details(game, member, results=False)),
-                            view=CharacterActionView(self, member), ephemeral=True,
+                            view=None if game.phase == "밤" and member.role in RANDOM_NIGHT_ROLES
+                            else CharacterActionView(self, member), ephemeral=True,
                             allowed_mentions=discord.AllowedMentions.none(),
                         )
                     return
@@ -1351,6 +1399,9 @@ class GameView(MafiaView):
                     if game.phase != expected:
                         await interaction.response.send_message("지금은 해당 행동을 할 수 없어요.", ephemeral=True)
                         return
+                    if expected == "밤" and player.role in RANDOM_NIGHT_ROLES:
+                        await interaction.response.send_message(code_box(role_details(game, player, results=False)), ephemeral=True)
+                        return
                     if label == "마피아 공격" and not game.can_attack(player):
                         await interaction.response.send_message("마피아 진영만 사용할 수 있어요.", ephemeral=True)
                         return
@@ -1439,16 +1490,17 @@ def install(bot, registry) -> None:
                 "한 명 치료. 자힐가능",
                 "",
                 "탐정 [추적/수사과학/관찰력] (시민팀)",
-                "대상의 행동을 추적",
+                "무작위 대상의 행동을 추적",
                 "",
                 "기자 [자료조사] (시민팀)",
-                "대상의 역할 공개. 1회성",
+                "무작위 대상의 역할 공개. 1회성",
                 "",
                 "군인 [건강] (시민팀)",
-                "대상을 보호. 1회 공격을 버팀.",
+                "무작위 대상을 보호. 1회 공격을 버팀.",
                 "",
                 "영매 [정신력/오컬트] (시민팀)",
-                "사망자의 유언 청취. 생존자 곁에 남은 사망자의 흔적 확인",
+                "무작위 대상이 사망자면 유언을 들어요.",
+                "생존자면 그 사람이 밤 행동 대상으로 선택했던 사망자의 이름이 흔적으로 떠요.",
                 "",
                 "기본 확률은 마피아 70% · 나머지 50%",
                 "참조 기능치 합계의 60%를 더해 최대 90%까지 올라가요.",

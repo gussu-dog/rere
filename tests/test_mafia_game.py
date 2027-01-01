@@ -148,6 +148,7 @@ class MafiaTests(unittest.TestCase):
 
     def test_one_owner_controls_multiple_independent_characters(self):
         game = fixture(["마피아", "경찰", "의사", "해커"])
+        game.players[4].connected_day = 1
         m.sessions[10] = game
         for player in game.players.values():
             player.owner_id = 99
@@ -353,11 +354,8 @@ class MafiaTests(unittest.TestCase):
         self.assertEqual(len(citizen), 1)
         self.assertIsInstance(citizen[0], m.TargetSelect)
         self.assertEqual(citizen[0].kind, "hidden")
-        self.assertEqual(len(spy), 1)
-        self.assertIsInstance(spy[0], m.TargetSelect)
-        self.assertEqual(spy[0].kind, "hidden")
-        self.assertEqual(len(hacker), 1)
-        self.assertEqual(hacker[0].kind, "hidden")
+        self.assertFalse(spy)
+        self.assertFalse(hacker)
         game.players[4].connected_day = 1
         self.assertEqual(m.CharacterActionView(panel, game.players[4]).children[0].kind, "hidden")
         self.assertIn("팀 대화", [getattr(b, "label", None) for b in m.CharacterActionView(panel, game.players[1]).children])
@@ -530,12 +528,12 @@ class MafiaTests(unittest.TestCase):
         self.assertIsNone(game.actions[2])
         self.assertIsNone(game.attacks[1])
         self.assertIsNotNone(game.actions[3])
-        self.assertIsNotNone(game.actions[4])
-        self.assertIsNotNone(game.actions[5])
-        self.assertIn(4, game.contact_attempts)
-        self.assertNotIn(5, game.contact_attempts)
+        self.assertNotIn(4, game.actions)
+        self.assertNotIn(5, game.actions)
         self.assertNotIn(6, game.actions)
         game.assign_random_night_targets()
+        self.assertIsNotNone(game.actions[4])
+        self.assertIsNotNone(game.actions[5])
         self.assertIsNotNone(game.actions[6])
         self.assertNotIn("시간 초과", game.players[6].inbox[-1])
         self.assertTrue(game.all_choices_ready())
@@ -701,7 +699,9 @@ class MafiaTests(unittest.TestCase):
     def test_correct_contact_never_rolls_and_only_unlocks_next_night(self):
         for role in ("스파이", "해커"):
             game = fixture(["마피아", role, "경찰", "의사", "군인", "탐정"])
-            game.choose_night_target(2, 1)
+            game.actions = {5: None, 6: None}
+            with patch.object(m.random, "choice", return_value=1):
+                game.assign_random_night_targets()
             with patch.object(m.random, "randint", side_effect=AssertionError("unexpected roll")):
                 game.resolve_night()
             self.assertEqual(game.players[2].connected_day, 2)
@@ -709,6 +709,32 @@ class MafiaTests(unittest.TestCase):
             game.begin_next_night()
             self.assertTrue(game.team_chat_available(game.players[1]))
             self.assertEqual(game.success_rate(game.players[2], attack=True), 50)
+
+    def test_random_contacts_exclude_previous_attempts_after_failure_and_dead_players(self):
+        for role in ("스파이", "해커"):
+            game = fixture(["마피아", role, "경찰", "의사", "영매", "군인", "기자"])
+            game.players[5].alive = False
+            game.players[6].used = True
+            game.players[7].used = True
+            game.night_selections = {}
+            game.prepare_night()
+            partner = game.players[2]
+            for target, candidates in [(3, [1, 3, 4, 6, 7]), (4, [1, 4, 7]), (7, [1, 7]), (1, [1])]:
+                game.choose_night_target(2, 1)
+                self.assertNotIn(2, game.night_selections)
+                for uid in (1, 3, 4):
+                    game.choose_night_target(uid, None)
+                self.assertTrue(game.all_choices_ready())
+                with patch.object(m.random, "choice", return_value=target) as draw, patch.object(m.random, "randint", return_value=100):
+                    run(m.finish_phase(game, expired=True))
+                    draw.assert_called_once_with(candidates)
+                self.assertEqual(game.actions[2], target)
+                self.assertIn(target, partner.contact_targets)
+                game.players[6].alive = False
+                game.begin_next_night()
+            self.assertTrue(game.team_access(partner))
+            game.choose_night_target(2, 3)
+            self.assertEqual((game.attacks if role == "스파이" else game.actions)[2], 3)
 
     def test_execution_promotes_partner_even_before_contact(self):
         for role in ("스파이", "해커"):
@@ -991,7 +1017,7 @@ class MafiaTests(unittest.TestCase):
         expected = None
         for player in game.alive():
             children = m.CharacterActionView(panel, player).children
-            if player.role in m.RANDOM_NIGHT_ROLES:
+            if game.random_night_action(player):
                 self.assertFalse(children)
                 expected_hint = "사용할 능력이 없어요" if player.role == "기자" else "무작위"
                 self.assertIn(expected_hint, m.role_details(game, player, results=False))

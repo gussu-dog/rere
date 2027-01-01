@@ -24,6 +24,7 @@ from urllib.parse import quote
 
 import whispers
 import scheduled_messages
+import session_rooms
 import holiday_greetings
 import recovery
 import peer_watch
@@ -9020,6 +9021,7 @@ async def main() -> int | None:
 
 whispers.install(bot, registry.selections_path.parent)
 scheduled_messages.install(bot, registry.selections_path.parent)
+session_rooms.install(bot, registry.selections_path.parent)
 holiday_greetings.install(bot, registry.selections_path.parent)
 mafia_game.install(bot, registry)
 forum_warm_complete = forum_search.install(bot, registry.selections_path.parent)

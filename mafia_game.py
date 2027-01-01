@@ -21,7 +21,7 @@ DESCRIPTIONS = {
     "경찰": "추적·수사과학·관찰력 수치를 합산해 진영을 조사해요. 스파이는 시민팀으로 보여요.",
     "의사": "응급처치·의료·의학 수치를 합산해 한 명을 보호해요. 자신도 선택할 수 있어요.",
     "탐정": "추적·수사과학·관찰력 수치를 합산해 무작위로 정해진 한 명의 밤 행동을 추적해요.",
-    "기자": "자료조사로 무작위 대상의 역할을 취재해 다음 아침 공개해요. 성공은 게임 중 한 번이고 실패하면 다음 밤에 다시 시도해요.",
+    "기자": "둘째 밤부터 자료조사로 무작위 대상의 역할을 취재해 다음 아침 한 번 공개해요. 패널티는 둘째 밤 2개, 셋째 밤 1개, 이후에는 없어요.",
     "군인": "무작위로 정해진 한 명의 공격을 대신 맞아요. 건강 판정에 성공하면 버티고, 실패하면 대신 탈락해요.",
     "영매": "생존자와 사망자 중 한 명이 무작위로 정해져요. 사망자라면 유언을 듣고, 생존자라면 그 사람이 밤 행동 대상으로 선택했던 사망자의 이름을 확인해요.",
 }
@@ -161,7 +161,7 @@ class Game:
 
     def needs_night_action(self, player: Player) -> bool:
         return (player.role in {"경찰", "의사", "탐정", "해커", "영매"}
-                or player.role == "기자" and not player.used
+                or player.role == "기자" and self.day >= 2 and not player.used
                 or player.role == "스파이" and not player.connected_day
                 or player.role == "군인" and not player.used)
 
@@ -260,9 +260,14 @@ class Game:
         if automatic:
             player.inbox.append(f"{self.day}일 밤 · 해커의 조작으로 공격 판정 자동 성공!")
             return True
-        roll = random.randint(1, 100)
+        penalty = {2: 2, 3: 1}.get(self.day, 0) if player.role == "기자" else 0
+        rolls = [random.randint(1, 100) for _ in range(1 + penalty)]
+        roll = max(rolls)
         success = roll <= rate
-        player.inbox.append(f"{self.day}일 밤 · 주사위 [{roll}] / 성공률 {rate}% · {'성공' if success else '실패'}")
+        dice = f"주사위 [{roll}] / 성공률 {rate}%"
+        if penalty:
+            dice = f"패널티 {penalty}개 · 주사위 {rolls} → {roll} / 기준 {rate}"
+        player.inbox.append(f"{self.day}일 밤 · {dice} · {'성공' if success else '실패'}")
         if not success:
             player.inbox.append(FAILURE_HINTS[player.role])
         return success
@@ -285,7 +290,8 @@ class Game:
         active = {p.player_id for p in self.alive()}
         for actor in self.invalid_selections & active:
             self.players[actor].inbox.append(FAILURE_HINTS[self.players[actor].role])
-        actions = {uid: target for uid, target in self.actions.items() if uid in active}
+        actions = {uid: target for uid, target in self.actions.items() if uid in active
+                   and (self.players[uid].role != "기자" or self.needs_night_action(self.players[uid]))}
         for uid, target in actions.items():
             if self.players[uid].role in {"해커", "스파이"}:
                 self.contact_attempts.discard(uid)
@@ -314,8 +320,6 @@ class Game:
             if (uid in blocked and uid not in falsified) or target is None or player.role == "군인" or player.role == "해커" and uid not in self.contact_attempts:
                 continue
             subject = self.players[target]
-            if player.role == "기자" and player.used:
-                continue
             guaranteed_contact = uid in self.contact_attempts and subject.role == "마피아"
             if not guaranteed_contact and uid not in falsified and not self.check(player):
                 continue
@@ -1496,7 +1500,8 @@ def install(bot, registry) -> None:
                 "무작위 대상의 행동을 추적",
                 "",
                 "기자 [자료조사] (시민팀)",
-                "무작위 대상의 역할 공개. 1회성",
+                "둘째 밤부터 무작위 대상의 역할 공개. 성공 1회",
+                "패널티는 둘째 밤 2개, 셋째 밤 1개, 넷째 밤부터 없음",
                 "",
                 "군인 [건강] (시민팀)",
                 "무작위 대상을 보호. 1회 공격을 버팀.",

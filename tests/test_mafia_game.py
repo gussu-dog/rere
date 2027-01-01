@@ -43,6 +43,7 @@ class MafiaTests(unittest.TestCase):
 
     def test_spy_investigation_and_dead_reporter_publication(self):
         game = fixture(["스파이", "경찰", "기자", "의사", "마피아", "탐정"])
+        game.day = 2
         game.actions = {1: None, 2: 1, 3: 1, 4: 4, 5: None, 6: 2}
         game.attacks = {5: 3}
         game.resolve_night()
@@ -51,6 +52,38 @@ class MafiaTests(unittest.TestCase):
         self.assertTrue(game.players[3].used)
         self.assertTrue(any("스파이" in line for line in game.news))
         self.assertIn("P1", game.players[6].inbox[-1])
+
+    def test_reporter_waits_first_night_even_if_target_is_submitted(self):
+        game = fixture(["마피아", "경찰", "의사", "기자"])
+        game.prepare_night()
+        with patch.object(m.random, "choice") as draw:
+            game.assign_random_night_targets()
+            draw.assert_not_called()
+        game.actions[4] = 1
+        game.resolve_night()
+        self.assertFalse(game.players[4].used)
+        self.assertNotIn(4, game.night_history)
+        self.assertFalse(any("【기사】" in line for line in game.news))
+        self.assertFalse(game.players[4].inbox)
+
+    def test_reporter_penalty_decreases_until_first_publication(self):
+        game = fixture(["마피아", "경찰", "의사", "기자"])
+        reporter = game.players[4]
+        for day, rolls in [(2, [1, 2, 51]), (3, [99, 1]), (4, [50])]:
+            game.begin_next_night()
+            self.assertEqual(game.day, day)
+            self.assertTrue(game.needs_night_action(reporter))
+            with patch.object(m.random, "randint", side_effect=rolls) as dice:
+                game.assign_random_night_targets()
+                game.resolve_night()
+            self.assertEqual(dice.call_count, len(rolls))
+            self.assertEqual(reporter.used, day == 4)
+            self.assertEqual(any("【기사】" in line for line in game.news), day == 4)
+            if day < 4:
+                self.assertIn(f"패널티 {4-day}개", reporter.inbox[-2])
+                self.assertIn(f"→ {max(rolls)}", reporter.inbox[-2])
+        game.begin_next_night()
+        self.assertFalse(game.needs_night_action(reporter))
 
     def test_hacker_blocks_protection_and_investigation(self):
         game = fixture(["해커", "경찰", "의사", "마피아", "탐정", "기자"])
@@ -960,7 +993,8 @@ class MafiaTests(unittest.TestCase):
             children = m.CharacterActionView(panel, player).children
             if player.role in m.RANDOM_NIGHT_ROLES:
                 self.assertFalse(children)
-                self.assertIn("무작위", m.role_details(game, player, results=False))
+                expected_hint = "사용할 능력이 없어요" if player.role == "기자" else "무작위"
+                self.assertIn(expected_hint, m.role_details(game, player, results=False))
                 continue
             select = children[0]
             self.assertEqual(select.kind, "hidden")
@@ -1020,6 +1054,7 @@ class MafiaTests(unittest.TestCase):
     def test_random_citizen_targets_are_private_once_per_night_and_vote_normally(self):
         for role in ("탐정", "기자", "군인", "영매"):
             game = fixture(["마피아", "경찰", "의사", role, "스파이"])
+            game.day = 2
             game.players[5].alive = False
             game.players[4].owner_id = 99
             game.night_selections = {}
@@ -1154,6 +1189,7 @@ class MafiaTests(unittest.TestCase):
     def test_hacker_forges_investigations_even_when_investigator_would_fail(self):
         for role in ("경찰", "탐정", "기자", "영매"):
             game = fixture(["해커", role, "의사", "마피아", "군인", "기자"])
+            game.day = 2
             game.actions = {1: 2, 2: 3}
             game.night_history[3] = {6}
             game.players[6].alive = False

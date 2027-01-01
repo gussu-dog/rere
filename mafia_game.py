@@ -1146,6 +1146,51 @@ class ExecutionVoteView(MafiaView):
             self.add_item(button)
 
 
+class EndGameView(MafiaView):
+    def __init__(self, game: Game):
+        super().__init__(timeout=60)
+        self.game = game
+        self.revision = game.revision
+        self.resolved = False
+
+    @discord.ui.button(label="취소", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.decide(interaction, False)
+
+    @discord.ui.button(label="종료하기", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.decide(interaction, True)
+
+    async def decide(self, interaction: discord.Interaction, confirm: bool):
+        game = self.game
+        async with game.lock:
+            if interaction.user.id != game.owner_id:
+                await interaction.response.send_message("모집한 사람만 진행할 수 있어요.", ephemeral=True)
+                return
+            if self.resolved or self.is_finished():
+                await interaction.response.defer()
+                return
+            self.resolved = True
+            self.stop()
+            if (sessions.get(game.channel_id) is not game or game.phase in {"모집", "종료"}
+                    or self.revision != game.revision):
+                await interaction.response.edit_message(content="진행 상황이 바뀌어서 종료 요청을 취소했어요.", view=None)
+                return
+            if not confirm:
+                await interaction.response.edit_message(content="게임을 계속할게요!", view=None)
+                return
+            await interaction.response.edit_message(content="게임을 종료했어요.", view=None)
+            game.phase = "종료"
+            game.news = ["게임을 종료했어요."]
+            set_phase_timer(game)
+            try:
+                await update_team_windows(game)
+                await refresh(game, repost=True)
+            finally:
+                if sessions.get(game.channel_id) is game:
+                    sessions.pop(game.channel_id)
+
+
 class GameView(MafiaView):
     def __init__(self, game: Game):
         super().__init__(timeout=None)
@@ -1399,7 +1444,12 @@ class GameView(MafiaView):
                         await interaction.followup.send("캐릭터 기능치를 읽지 못했어요. 잠시 후 시작을 다시 눌러 주세요.", ephemeral=True)
                         return
                     game.start()
-                elif label in {"모집 취소", "게임 종료"}:
+                elif label == "게임 종료":
+                    await interaction.response.send_message(
+                        "정말 마피아게임을 종료할까요? 종료하면 이어서 플레이할 수 없어요!",
+                        view=EndGameView(game), ephemeral=True)
+                    return
+                elif label == "모집 취소":
                     game.phase = "종료"
                     game.news = ["게임을 종료했어요."]
                 elif label == "내 역할 / 결과" and player and game.phase != "모집":

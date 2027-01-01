@@ -29,6 +29,44 @@ class MafiaTests(unittest.TestCase):
         timers.start()
         self.addCleanup(timers.stop)
 
+    def test_end_button_requires_private_confirmation_and_cancel_keeps_game(self):
+        game = fixture(["마피아", "경찰", "의사", "군인"])
+        m.sessions[10] = game
+        panel = m.GameView(game)
+        interaction = S(user=S(id=1), response=S(send_message=AsyncMock(), edit_message=AsyncMock(), defer=AsyncMock()))
+        run(panel.callback_for("게임 종료")(interaction))
+        prompt = interaction.response.send_message.await_args
+        self.assertTrue(prompt.kwargs["ephemeral"])
+        self.assertEqual(game.phase, "밤")
+        view = prompt.kwargs["view"]
+        run(view.cancel.callback(interaction))
+        run(view.confirm.callback(interaction))
+        self.assertEqual(game.phase, "밤")
+        self.assertIs(m.sessions[10], game)
+        run(panel.callback_for("게임 종료")(interaction))
+        view = interaction.response.send_message.await_args.kwargs["view"]
+        with patch.object(m, "refresh", AsyncMock()) as refresh:
+            run(view.confirm.callback(interaction))
+            refresh.assert_awaited_once_with(game, repost=True)
+        self.assertEqual(game.phase, "종료")
+        self.assertNotIn(10, m.sessions)
+
+    def test_only_owner_can_confirm_and_old_prompt_cannot_end_new_phase(self):
+        game = fixture(["마피아", "경찰", "의사", "군인"])
+        m.sessions[10] = game
+        view = m.EndGameView(game)
+        interaction = S(user=S(id=2), response=S(send_message=AsyncMock(), edit_message=AsyncMock()))
+        run(view.confirm.callback(interaction))
+        self.assertEqual(game.phase, "밤")
+        self.assertTrue(interaction.response.send_message.await_args.kwargs["ephemeral"])
+        interaction.user.id = 1
+        game.revision += 1
+        game.phase = "토론"
+        run(view.confirm.callback(interaction))
+        self.assertEqual(game.phase, "토론")
+        self.assertIs(m.sessions[10], game)
+        self.assertIsNone(interaction.response.edit_message.await_args.kwargs["view"])
+
     def test_all_supported_player_counts_have_required_roles(self):
         for count in range(4, 8):
             game = fixture([""] * count)

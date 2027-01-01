@@ -14,9 +14,9 @@ from discord import app_commands
 MAFIA = {"마피아", "스파이", "해커"}
 PHASE_SECONDS = {"밤": 120, "토론": 600, "투표": 60, "최후변론": 60, "처형 투표": 60}
 DESCRIPTIONS = {
-    "마피아": "매일 밤 사격으로 한 명을 공격해요. 접선한 해커가 살아 있으면 공격 판정이 자동 성공해요.",
-    "스파이": "경찰에게 시민팀으로 보여요. 밤 행동으로 한 명에게 접선을 시도해요. 성공한 대상이 마피아면 다음 밤부터 별도 공격과 팀 대화가 가능해요.",
-    "해커": "한 명을 골라요. 마피아면 접선을 시도하고, 그 외에는 능력을 방해하고, 조사 결과는 거짓 정보로 바꿔요. 접선 성공 다음 밤부터 마피아의 공격 판정을 자동 성공시켜요.",
+    "마피아": "매일 밤 기본 70%로 한 명을 공격해요. 접선한 해커가 살아 있으면 공격 판정이 자동 성공해요.",
+    "스파이": "경찰에게 시민팀으로 보여요. 마피아를 고르면 바로 접선하고 다음 밤부터 별도 공격과 팀 대화가 가능해요.",
+    "해커": "마피아를 고르면 바로 접선하고 다음 밤부터 마피아의 공격 판정을 자동 성공시켜요. 그 외에는 능력을 방해하고 조사 결과를 거짓 정보로 바꿔요.",
     "경찰": "추적·수사과학·관찰력 수치를 합산해 진영을 조사해요. 스파이는 시민팀으로 보여요.",
     "의사": "응급처치·의료·의학 수치를 합산해 한 명을 보호해요. 자신도 선택할 수 있어요.",
     "탐정": "추적·수사과학·관찰력 수치를 합산해 대상의 밤 행동 대상을 알아내요.",
@@ -58,6 +58,7 @@ class Player:
     character_value: str = ""
     skill_values: dict[str, int] = field(default_factory=dict)
     connected_day: int = 0
+    inherited_mafia: bool = False
     last_words: str = ""
 
 
@@ -128,10 +129,24 @@ class Game:
     def finish_if_decided(self) -> bool:
         outcome = self.winner()
         if not outcome:
+            self.replace_fallen_mafia()
             return False
         self.phase = "종료"
         self.news.append(outcome)
         return True
+
+    def replace_fallen_mafia(self) -> None:
+        if any(p.role == "마피아" for p in self.alive()):
+            return
+        if not any(p.role == "마피아" for p in self.players.values()):
+            return
+        for player in self.alive():
+            if player.role in {"스파이", "해커"}:
+                player.role = "마피아"
+                player.connected_day = 0
+                player.inherited_mafia = True
+                player.inbox.append(f"{self.day}일째 · 마피아 역할을 이어받았어요! 다음 밤부터 한 명을 공격할 수 있어요.")
+                break
 
     def team_access(self, player: Player) -> bool:
         return player.alive and (player.role == "마피아" or
@@ -231,7 +246,8 @@ class Game:
         skills = {"사격"} if attack else ROLE_SKILLS[player.role]
         value = sum(max(0, value) for name, value in player.skill_values.items()
                     if any("".join(part.split()) in skills for part in name.replace("(", "|").replace(")", "").split("|")))
-        return min(90, 50 + max(0, value) * 3 // 5)
+        base = 70 if player.role == "마피아" else 50
+        return min(90, base + value * 3 // 5)
 
     def check(self, player: Player, *, attack: bool = False, automatic: bool = False) -> bool:
         rate = self.success_rate(player, attack=attack)
@@ -252,9 +268,10 @@ class Game:
             self.players[actor].inbox.append(FAILURE_HINTS[self.players[actor].role])
         actions = {uid: target for uid, target in self.actions.items() if uid in active}
         for uid, target in actions.items():
-            if self.players[uid].role == "해커":
+            if self.players[uid].role in {"해커", "스파이"}:
                 self.contact_attempts.discard(uid)
-                if target is not None and self.players[target].role == "마피아" and not self.players[uid].connected_day:
+                if target is not None and not self.players[uid].connected_day and (
+                        self.players[uid].role == "스파이" or self.players[target].role == "마피아"):
                     self.contact_attempts.add(uid)
         blocked = {target for uid, target in actions.items()
                    if self.players[uid].role == "해커" and uid not in self.contact_attempts
@@ -280,7 +297,8 @@ class Game:
             subject = self.players[target]
             if player.role == "기자" and player.used:
                 continue
-            if uid not in falsified and not self.check(player):
+            guaranteed_contact = uid in self.contact_attempts and subject.role == "마피아"
+            if not guaranteed_contact and uid not in falsified and not self.check(player):
                 continue
             if uid in self.contact_attempts:
                 if subject.role == "마피아":
@@ -1028,6 +1046,8 @@ class TeamChatView(MafiaView):
 
 def role_details(game: Game, player: Player, *, results: bool = True) -> str:
     details = [player.name, f"상태 · {'생존' if player.alive else '탈락'}"]
+    if player.inherited_mafia and not results and game.phase == "밤" and player.alive:
+        details.append("마피아 역할을 이어받았어요! 공격할 대상을 골라 주세요.")
     if results and game.team_access(player):
         partners = ", ".join(p.name for p in game.players.values()
                              if p.player_id != player.player_id and game.team_access(p))
@@ -1404,7 +1424,7 @@ def install(bot, registry) -> None:
         if mode.value == "roles":
             lines = [
                 "마피아 [사격] (마피아팀)",
-                "한 명 공격",
+                "한 명 공격 · 기본 70%",
                 "",
                 "스파이 [은밀행동] (마피아팀)",
                 "경찰에게 시민팀으로 보임. 접선 후 추가 공격",
@@ -1430,8 +1450,10 @@ def install(bot, registry) -> None:
                 "영매 [정신력/오컬트] (시민팀)",
                 "사망자의 유언 청취. 생존자 곁에 남은 사망자의 흔적 확인",
                 "",
-                "기본 50% + 참조 기능치 합계의 60% · 최대 90%",
-                "스파이와 해커는 마피아와 접선하면 추가능력이 해금됩니다.",
+                "기본 확률은 마피아 70% · 나머지 50%",
+                "참조 기능치 합계의 60%를 더해 최대 90%까지 올라가요.",
+                "스파이·해커는 마피아를 선택하면 확정 접선하고 다음 밤부터 추가 능력을 사용해요.",
+                "마피아가 탈락하면 접선 여부와 관계없이 남은 팀원이 마피아 역할을 이어받아요.",
             ]
             await interaction.response.send_message(
                 "직업별로 짧게 알려드릴게요!\n\n" + code_box("\n".join(lines)),

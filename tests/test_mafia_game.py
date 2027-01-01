@@ -195,9 +195,9 @@ class MafiaTests(unittest.TestCase):
             self.assertIn("참가할 캐릭터가 없", picker_message.edit.call_args.kwargs["content"])
         m.sessions.clear()
 
-    def test_skill_rates_and_attack_uses_best_firearm(self):
+    def test_skill_rates_and_mafia_attack_bonus(self):
         game = fixture(["마피아", "경찰", "의사", "군인"])
-        for value, expected in [(0, 50), (20, 62), (50, 80), (80, 90), (100, 90), (150, 90)]:
+        for value, expected in [(0, 70), (20, 82), (50, 90), (80, 90), (100, 90), (150, 90)]:
             game.players[1].skill_values = {"사격 | 권총": value, "사격 | 라/산": 0}
             self.assertEqual(game.success_rate(game.players[1], attack=True), expected)
         game.players[1].skill_values = {"사격 | 권총": 40, "사격 | 라/산": 80}
@@ -620,12 +620,51 @@ class MafiaTests(unittest.TestCase):
         self.assertFalse(game.players[3].alive)
         self.assertFalse(any("방해" in item for item in game.players[1].inbox))
         self.assertTrue(any("접선" in item for item in game.players[1].inbox))
-        failed = fixture(["마피아", "해커", "경찰", "의사", "군인", "탐정"])
-        failed.actions = {2: 1}
-        with patch.object(m.random, "randint", return_value=100):
-            failed.resolve_night()
-        self.assertEqual(failed.players[2].connected_day, 0)
-        self.assertFalse(any("방해" in item for item in failed.players[1].inbox))
+
+    def test_correct_contact_never_rolls_and_only_unlocks_next_night(self):
+        for role in ("스파이", "해커"):
+            game = fixture(["마피아", role, "경찰", "의사", "군인", "탐정"])
+            game.choose_night_target(2, 1)
+            with patch.object(m.random, "randint", side_effect=AssertionError("unexpected roll")):
+                game.resolve_night()
+            self.assertEqual(game.players[2].connected_day, 2)
+            self.assertFalse(game.team_chat_available(game.players[1]))
+            game.begin_next_night()
+            self.assertTrue(game.team_chat_available(game.players[1]))
+            self.assertEqual(game.success_rate(game.players[2], attack=True), 50)
+
+    def test_execution_promotes_partner_even_before_contact(self):
+        for role in ("스파이", "해커"):
+            for connected in (0, 1):
+                game = fixture(["마피아", role, "경찰", "의사", "군인", "탐정"])
+                partner = game.players[2]
+                partner.connected_day = connected
+                game.nominee = 1
+                game.execution_votes = {3: True}
+                game.resolve_execution()
+                self.assertEqual(partner.role, "마피아")
+                self.assertTrue(game.can_attack(partner))
+                self.assertFalse(game.needs_night_action(partner))
+                self.assertEqual(game.success_rate(partner, attack=True), 70)
+                self.assertIn("이어받", m.role_details(game, partner, results=False))
+                self.assertNotIn("이어받", game.render())
+                game.choose_night_target(2, 3)
+                with patch.object(m.random, "randint", return_value=71):
+                    game.resolve_night()
+                self.assertTrue(game.players[3].alive)
+                self.assertEqual(sum("이어받" in line for line in partner.inbox), 1)
+
+    def test_night_loss_promotes_only_surviving_partner(self):
+        game = fixture(["마피아", "스파이", "경찰", "의사", "군인", "탐정"])
+        game.players[2].connected_day = 1
+        game.attacks = {2: 1}
+        game.resolve_night()
+        self.assertEqual(game.players[2].role, "마피아")
+        self.assertIn("이어받", game.players[2].inbox[-1])
+        game.begin_next_night()
+        game.attacks = {2: 3}
+        game.resolve_night()
+        self.assertFalse(game.players[3].alive)
 
     def test_doctor_only_reports_actual_healing_once(self):
         for victim, roll, result in [(3, 1, "치료했어요."), (4, 1, "치료할 필요가 없었어요."),
@@ -1095,7 +1134,7 @@ class MafiaTests(unittest.TestCase):
     def test_success_rate_sums_all_matching_skills_before_bonus(self):
         game = fixture(["마피아", "경찰", "의사", "영매"])
         cases = [
-            (1, {"사격 | 권총": 10, "사격(라/산)": 20, "관찰력": 80}, 68),
+            (1, {"사격 | 권총": 10, "사격(라/산)": 20, "관찰력": 80}, 88),
             (2, {"추적": 10, "과학 | 수사과학": 15, "관찰력": 20, "건강": 90}, 77),
             (3, {"응급처치": 10, "의료": 20, "의학": 10}, 74),
             (4, {"정신": 10, "오컬트": 20}, 68),
@@ -1105,7 +1144,7 @@ class MafiaTests(unittest.TestCase):
         for pid, skills, expected in cases:
             game.players[pid].skill_values = skills
             self.assertEqual(game.success_rate(game.players[pid]), expected)
-        self.assertEqual(game.success_rate(game.players[1], attack=True), 68)
+        self.assertEqual(game.success_rate(game.players[1], attack=True), 88)
 
 
     def test_nonmedium_cannot_submit_dead_target_from_hidden_picker(self):

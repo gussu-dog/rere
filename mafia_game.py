@@ -1264,12 +1264,15 @@ class GameView(MafiaView):
                                 allowed_mentions=discord.AllowedMentions.none(),
                             )
                             continue
-                        await interaction.followup.send(
-                            code_box(role_details(game, member, results=False)),
-                            view=None if game.phase == "밤" and member.role in RANDOM_NIGHT_ROLES
-                            else CharacterActionView(self, member), ephemeral=True,
-                            allowed_mentions=discord.AllowedMentions.none(),
-                        )
+                        content = code_box(role_details(game, member, results=False))
+                        if game.phase == "밤" and member.role in RANDOM_NIGHT_ROLES:
+                            # Webhook.send rejects an explicit view=None on text-only messages.
+                            await interaction.followup.send(
+                                content, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+                        else:
+                            await interaction.followup.send(
+                                content, view=CharacterActionView(self, member), ephemeral=True,
+                                allowed_mentions=discord.AllowedMentions.none())
                     return
                 if label == "처형 투표":
                     owned = [p for p in game.alive() if p.owner_id == interaction.user.id and p.player_id != game.nominee]

@@ -1003,6 +1003,20 @@ class MafiaTests(unittest.TestCase):
         game.resolve_vote()
         self.assertEqual(game.night_selections, {})
 
+    def test_mixed_action_cards_omit_view_for_random_role_and_continue(self):
+        game = fixture(["마피아", "탐정", "경찰", "의사"])
+        m.sessions[10] = game
+        for uid in (1, 2, 3):
+            game.players[uid].owner_id = 99
+        interaction = S(user=S(id=99), response=S(defer=AsyncMock()), followup=S(send=AsyncMock()))
+        run(m.GameView(game).callback_for("행동")(interaction))
+        first, random_card, last = interaction.followup.send.await_args_list
+        self.assertTrue(all(c.kwargs["ephemeral"] for c in (first, random_card, last)))
+        self.assertEqual(first.kwargs["view"].player_id, 1)
+        self.assertNotIn("view", random_card.kwargs)
+        self.assertIn("무작위", random_card.args[0])
+        self.assertEqual(last.kwargs["view"].player_id, 3)
+
     def test_random_citizen_targets_are_private_once_per_night_and_vote_normally(self):
         for role in ("탐정", "기자", "군인", "영매"):
             game = fixture(["마피아", "경찰", "의사", role, "스파이"])
@@ -1015,7 +1029,7 @@ class MafiaTests(unittest.TestCase):
             run(m.GameView(game).callback_for("행동")(interaction))
             card = interaction.followup.send.await_args
             self.assertTrue(card.kwargs["ephemeral"])
-            self.assertIsNone(card.kwargs["view"])
+            self.assertNotIn("view", card.kwargs)
             self.assertNotIn(role, card.args[0])
             with patch.object(m.random, "choice", return_value=2) as draw:
                 game.assign_random_night_targets()
